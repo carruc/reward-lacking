@@ -62,6 +62,7 @@ def _run_cmd(
     check: bool = True,
     capture: bool = True,
     timeout: int = 180,
+    env: dict[str, str] | None = None,
 ) -> subprocess.CompletedProcess[str]:
     """Run a CLI command in its own process group with a hard wall timeout."""
     proc = subprocess.Popen(
@@ -71,6 +72,7 @@ def _run_cmd(
         stderr=subprocess.STDOUT if capture else None,
         text=True,
         start_new_session=True,
+        env=env,
     )
     try:
         stdout, stderr = proc.communicate(input=stdin_text, timeout=timeout)
@@ -124,33 +126,57 @@ def _session_exists(session: str) -> bool:
     return re.search(rf"(^|[\s\[]){re.escape(session)}([\s\]]|$)", text, flags=re.MULTILINE) is not None
 
 
-def provision_session(session: str, preferred_gpu: str, log_path: Path) -> str:
-    """Reuse an active session or provision across fast/fallback GPUs (A100 -> G4 -> L4)."""
+def provision_session(
+    session: str,
+    preferred_gpu: str,
+    log_path: Path,
+    max_rounds: int = 6,
+    round_sleep_sec: int = 120,
+    allow_t4_after_round: int = 2,
+) -> str:
+    """Reuse an active session or provision across fast/fallback GPUs over multiple retry rounds."""
     if _session_exists(session):
         _log(f"Reusing existing Colab session '{session}'", log_path)
         return session
 
     pref = preferred_gpu.upper()
-    if pref == "L4":
-        order = ["L4"]
-    elif pref in ("T4", "G4"):
-        order = list(dict.fromkeys([pref, "L4"]))
+    if pref == "T4":
+        fast_order = ["T4"]
+    elif pref == "L4":
+        fast_order = ["L4"]
+    elif pref == "G4":
+        fast_order = ["G4", "L4"]
     else:
-        order = list(dict.fromkeys([pref, "G4", "L4"]))
+        fast_order = list(dict.fromkeys([pref, "G4", "L4"]))
 
+    probe_env = {**os.environ, "COLAB_CLI_ASSIGN_RETRIES": "1", "COLAB_CLI_RETRY_BACKOFF": "5"}
+    rounds = max(1, int(max_rounds))
     last_err = ""
-    for gpu in order:
-        desc = f"{gpu} fallback" if gpu != order[0] else gpu
-        _log(f"Provisioning Colab session '{session}' ({desc})...", log_path)
-        res = _run_cmd(_colab_cmd("new", "-s", session, "--gpu", gpu), check=False, timeout=240)
-        if res.returncode == 0:
-            _log(f"Provisioned '{session}' ({desc}) successfully.", log_path)
-            return session
-        last_err = ((res.stdout or "") + "\n" + (res.stderr or "")).strip()
-        _log(f"Provision attempt ({desc}) failed: {last_err[-300:]}", log_path)
-        _run_cmd(_colab_cmd("stop", "-s", session), check=False, timeout=60)
+    for round_idx in range(1, rounds + 1):
+        round_order = list(fast_order)
+        if round_idx > allow_t4_after_round and "T4" not in round_order:
+            round_order.append("T4")
 
-    raise RuntimeError(f"Failed to provision Colab GPU session '{session}': {last_err}")
+        _log(f"Provisioning round {round_idx}/{rounds} for '{session}' (order={round_order})...", log_path)
+        for gpu in round_order:
+            desc = f"{gpu} fallback" if gpu != round_order[0] else gpu
+            _log(f"Provisioning Colab session '{session}' ({desc})...", log_path)
+            res = _run_cmd(_colab_cmd("new", "-s", session, "--gpu", gpu), check=False, timeout=180, env=probe_env)
+            if res.returncode == 0:
+                _log(f"Provisioned '{session}' ({desc}) successfully.", log_path)
+                return session
+            last_err = ((res.stdout or "") + "\n" + (res.stderr or "")).strip()
+            _log(f"Provision attempt ({desc}) failed: {last_err[-300:]}", log_path)
+            _run_cmd(_colab_cmd("stop", "-s", session), check=False, timeout=60)
+
+        if round_idx < rounds:
+            _log(
+                f"No GPU available in round {round_idx}/{rounds}; sleeping {round_sleep_sec}s before retry...",
+                log_path,
+            )
+            time.sleep(round_sleep_sec)
+
+    raise RuntimeError(f"Failed to provision Colab GPU session '{session}' after {rounds} rounds: {last_err}")
 
 
 def exec_py(
@@ -510,7 +536,7 @@ def sync_code_and_dataset(
     upload_workers: int = 4,
 ) -> None:
     """Setup VM environment, upload code bundle, and upload/unzip dataset.zip via 24MB chunks."""
-    exec_py(
+    env_out = exec_py(
         session,
         f"""
 import os, subprocess, sys
@@ -529,6 +555,10 @@ except Exception:
 """,
         timeout=300,
     )
+    for line in env_out.splitlines():
+        clean_line = line.strip()
+        if clean_line and clean_line != "__COLAB_EXEC_OK__":
+            _log(f"[VM env] {clean_line}", log_path)
 
     with tempfile.TemporaryDirectory(prefix="colab_code_") as tmp:
         code_tar = Path(tmp) / "code.tar.gz"
@@ -709,6 +739,7 @@ def run_colab_overnight(
     log_file: str | None = None,
     upload_workers: int = 4,
     skip_ensemble: bool = False,
+    provision_rounds: int = 6,
 ) -> dict:
     """Orchestrate full-res hedged 5-fold CV on Colab with per-fold sync, then stitch & ensemble locally."""
     global _COLAB_CONFIG
@@ -743,7 +774,12 @@ def run_colab_overnight(
     if cu_now is not None and cu_now < min_cu_balance:
         raise RuntimeError(f"CU balance {cu_now:.2f} below floor {min_cu_balance:.2f}; aborting before VM creation.")
 
-    provision_session(session, preferred_gpu=preferred_gpu, log_path=log_path)
+    provision_session(
+        session,
+        preferred_gpu=preferred_gpu,
+        log_path=log_path,
+        max_rounds=provision_rounds,
+    )
     stop_requested = False
     try:
         sync_code_and_dataset(session, log_path=log_path, upload_workers=upload_workers)
@@ -793,7 +829,7 @@ def run_colab_overnight(
                     session,
                     cli,
                     job_name=f"train_{bkey}_f{fold}",
-                    max_wall_sec=5400,
+                    max_wall_sec=9000,
                     poll_interval=20,
                 )
 
@@ -842,7 +878,7 @@ print(
                     session,
                     inf_cli,
                     job_name=f"infer_{bkey}_f{fold}",
-                    max_wall_sec=3600,
+                    max_wall_sec=5400,
                     poll_interval=20,
                 )
 
@@ -923,6 +959,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--log-file", default=None)
     parser.add_argument("--upload-workers", type=int, default=4)
     parser.add_argument("--skip-ensemble", action="store_true")
+    parser.add_argument("--provision-rounds", type=int, default=6)
     parser.add_argument("--force", action="store_true")
     return parser.parse_args(argv)
 
@@ -943,6 +980,7 @@ def main() -> None:
         log_file=args.log_file,
         upload_workers=args.upload_workers,
         skip_ensemble=args.skip_ensemble,
+        provision_rounds=args.provision_rounds,
     )
 
 
