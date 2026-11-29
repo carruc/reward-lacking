@@ -469,6 +469,10 @@ def _is_concurrency_refusal(text: str) -> bool:
     return any(m in low for m in markers)
 
 
+def _push_succeeded(res: subprocess.CompletedProcess[str], combined: str) -> bool:
+    return res.returncode == 0 and "kernel push error" not in combined.lower()
+
+
 def _create_and_wait_kaggle_dataset(
     username: str,
     slug: str,
@@ -698,6 +702,7 @@ def run_kaggle_backbones(
     num_workers: int = 2,
     poll_interval: int = 60,
     max_hours: float = 11.5,
+    max_concurrent: int = 1,
     force: bool = False,
 ) -> dict[str, dict]:
     """Push Kaggle GPU kernels for pending backbones, poll status, and sync outputs locally."""
@@ -743,13 +748,18 @@ def run_kaggle_backbones(
         staged[bkey] = (kdir, slug)
         _log(f"Staged {bkey} -> {slug} ({(kdir / 'main.py').stat().st_size / 1e3:.1f} KB, ds={dataset_refs})", log_path)
 
+    conc_limit = max(1, int(max_concurrent))
     active: dict[str, str] = {}
     deferred: list[str] = []
     for bkey in pending:
+        if len(active) >= conc_limit:
+            deferred.append(bkey)
+            _log(f"Deferred {bkey} (max_concurrent={conc_limit} active slots filled).", log_path)
+            continue
         kdir, slug = staged[bkey]
         res = _run_kaggle(["kernels", "push", "-p", str(kdir), "--accelerator", accelerator], timeout=180)
         combined = ((res.stdout or "") + "\n" + (res.stderr or "")).strip()
-        if res.returncode == 0:
+        if _push_succeeded(res, combined):
             active[bkey] = slug
             _log(f"Pushed {bkey} ({slug}, {accelerator}): {combined}", log_path)
         elif active and _is_concurrency_refusal(combined):
@@ -764,12 +774,12 @@ def run_kaggle_backbones(
     last_states: dict[str, str] = {}
 
     while active or deferred:
-        while deferred and not active:
+        while deferred and len(active) < conc_limit:
             bkey = deferred.pop(0)
             kdir, slug = staged[bkey]
             res = _run_kaggle(["kernels", "push", "-p", str(kdir), "--accelerator", accelerator], timeout=180)
             combined = ((res.stdout or "") + "\n" + (res.stderr or "")).strip()
-            if res.returncode != 0:
+            if not _push_succeeded(res, combined):
                 raise RuntimeError(f"Deferred kaggle kernels push failed for {bkey} ({slug}):\n{combined}")
             active[bkey] = slug
             _log(f"Pushed deferred {bkey} ({slug}, {accelerator}): {combined}", log_path)
@@ -853,6 +863,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--num-workers", type=int, default=2)
     parser.add_argument("--poll-interval", type=int, default=60)
     parser.add_argument("--max-hours", type=float, default=11.5)
+    parser.add_argument("--max-concurrent", type=int, default=1)
     parser.add_argument("--force", action="store_true")
     return parser.parse_args(argv)
 
@@ -871,6 +882,7 @@ def main() -> None:
         num_workers=args.num_workers,
         poll_interval=args.poll_interval,
         max_hours=args.max_hours,
+        max_concurrent=args.max_concurrent,
         force=args.force,
     )
 
