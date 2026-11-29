@@ -291,7 +291,7 @@ def auto_vram_schedule(spec: BackboneSpec, device: torch.device) -> tuple[int, i
     if vram_gb >= 36.0:
         return 16, 2, False
     if vram_gb >= 20.0:
-        return 16, 2, True
+        return 16, 2, False
     return 8, 4, True
 
 

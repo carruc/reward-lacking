@@ -291,62 +291,48 @@ def train_overnight_fold(
     grad_ckpt = bool(auto_gc if cfg.grad_checkpointing is None else cfg.grad_checkpointing)
     eff_workers = min(int(cfg.num_workers), max(0, (os.cpu_count() or 4)))
 
-    try:
-        return _train_overnight_fold_once(
-            cfg=cfg,
-            spec=spec,
-            s1_epochs=s1_epochs,
-            s2_epochs=s2_epochs,
-            s2_warmup=s2_warmup,
-            patience=patience,
-            batch_size=batch_size,
-            grad_accum=grad_accum,
-            grad_ckpt=grad_ckpt,
-            eff_workers=eff_workers,
-            device=device,
-            clean_df=clean_df,
-            ov_df=ov_df,
-            clean_images=clean_images,
-            ov_images=ov_images,
-            teacher_logits_clean=teacher_logits_clean,
-            extra_images=extra_images,
-            extra_labels=extra_labels,
-            extra_weights=extra_weights,
-        )
-    except torch.cuda.OutOfMemoryError:
-        if grad_ckpt and batch_size <= 8:
-            raise
-        gc.collect()
-        if torch.cuda.is_available():
-            torch.cuda.empty_cache()
+    attempts: list[tuple[int, int, bool]] = [(batch_size, grad_accum, grad_ckpt)]
+    if not grad_ckpt:
+        attempts.append((batch_size, grad_accum, True))
+    if batch_size > 8:
         new_bs = max(8, batch_size // 2)
-        new_accum = max(1, 32 // new_bs)
-        print(
-            f"[{cfg.experiment_name} | fold {cfg.fold}] CUDA OOM at bs={batch_size} grad_ckpt={grad_ckpt}; "
-            f"retrying with bs={new_bs} grad_accum={new_accum} grad_ckpt=True",
-            flush=True,
-        )
-        return _train_overnight_fold_once(
-            cfg=cfg,
-            spec=spec,
-            s1_epochs=s1_epochs,
-            s2_epochs=s2_epochs,
-            s2_warmup=s2_warmup,
-            patience=patience,
-            batch_size=new_bs,
-            grad_accum=new_accum,
-            grad_ckpt=True,
-            eff_workers=eff_workers,
-            device=device,
-            clean_df=clean_df,
-            ov_df=ov_df,
-            clean_images=clean_images,
-            ov_images=ov_images,
-            teacher_logits_clean=teacher_logits_clean,
-            extra_images=extra_images,
-            extra_labels=extra_labels,
-            extra_weights=extra_weights,
-        )
+        attempts.append((new_bs, max(1, 32 // new_bs), True))
+
+    for idx, (cur_bs, cur_accum, cur_gc) in enumerate(attempts):
+        try:
+            return _train_overnight_fold_once(
+                cfg=cfg,
+                spec=spec,
+                s1_epochs=s1_epochs,
+                s2_epochs=s2_epochs,
+                s2_warmup=s2_warmup,
+                patience=patience,
+                batch_size=cur_bs,
+                grad_accum=cur_accum,
+                grad_ckpt=cur_gc,
+                eff_workers=eff_workers,
+                device=device,
+                clean_df=clean_df,
+                ov_df=ov_df,
+                clean_images=clean_images,
+                ov_images=ov_images,
+                teacher_logits_clean=teacher_logits_clean,
+                extra_images=extra_images,
+                extra_labels=extra_labels,
+                extra_weights=extra_weights,
+            )
+        except torch.cuda.OutOfMemoryError:
+            if idx + 1 >= len(attempts):
+                raise
+            next_bs, next_accum, next_gc = attempts[idx + 1]
+            gc.collect()
+            if torch.cuda.is_available():
+                torch.cuda.empty_cache()
+            print(
+                f"[{cfg.experiment_name} | fold {cfg.fold}] CUDA OOM at bs={cur_bs} grad_ckpt={cur_gc}; "
+                f"retrying with bs={next_bs} grad_accum={next_accum} grad_ckpt={next_gc}",
+                flush=True,
+            )
 
 
 def _train_overnight_fold_once(

@@ -26,7 +26,12 @@ from model.overnight.ensemble import (
 )
 from model.overnight.splits import DEFAULT_OVEREXPOSED_FOLDS, ensure_splits
 from model.overnight.trainer import OvernightTrainConfig, stitch_5fold_oof, train_overnight_fold
-from model.overnight.tta import infer_model_test_tta8_dual, save_npy_atomic
+from model.overnight.tta import (
+    average_fold_test_tta8_dual,
+    infer_fold_test_tta8_dual,
+    infer_model_test_tta8_dual,
+    save_npy_atomic,
+)
 from model.predict import DEFAULT_TEST_CSV, DEFAULT_TEST_DIR, write_and_verify_submission
 
 FULLRES_OUT_ROOT = REPO_ROOT / "artifacts" / "overnight_291126"
@@ -135,6 +140,88 @@ def stitch_and_infer_backbone(
             tf.add(fpath, arcname=str(fpath.relative_to(out_root)))
     tmp_tar.replace(tar_path)
     print(f"[sync] packed {tar_path} ({tar_path.stat().st_size / 1e6:.2f} MB)", flush=True)
+    return oof
+
+
+def infer_and_pack_fold(
+    backbone_key: str,
+    fold: int,
+    out_root: Path = FULLRES_OUT_ROOT,
+    ckpt_root: Path = FULLRES_CKPT_ROOT,
+    infer_batch_size: int = 128,
+    force: bool = False,
+    delete_ckpt: bool = True,
+) -> Path:
+    """Run single-fold dual 8x TTA test inference, pack compact fold archive, and drop VM checkpoint."""
+    exp_name = f"{backbone_key}__ce__hedged_gamma"
+    exp_dir = out_root / exp_name
+    ckpt_dir = ckpt_root / exp_name
+    sample_df = pd.read_csv(DEFAULT_TEST_CSV)
+    test_images = preload_images(sample_df["id"].astype(str).tolist(), DEFAULT_TEST_DIR)
+
+    infer_fold_test_tta8_dual(
+        experiment_dir=exp_dir,
+        ckpt_dir=ckpt_dir,
+        experiment_name=exp_name,
+        backbone_key=backbone_key,
+        test_images=test_images,
+        fold=fold,
+        batch_size=infer_batch_size,
+        force=force,
+    )
+
+    fold_dir = exp_dir / f"fold{fold}"
+    if not fold_dir.exists():
+        raise FileNotFoundError(f"Missing trained fold directory: {fold_dir}")
+
+    tar_path = out_root / f"sync_{backbone_key}_fold{fold}.tar.gz"
+    tmp_tar = out_root / f"sync_{backbone_key}_fold{fold}.tmp.tar.gz"
+    pack_files: list[Path] = [
+        p for p in sorted(fold_dir.rglob("*")) if p.is_file() and p.suffix != ".pt" and ".tmp" not in p.name
+    ]
+    for suffix in (
+        f"fold{fold}_test_probs.npy",
+        f"fold{fold}_test_logits.npy",
+        f"fold{fold}_test_probs_condrestore.npy",
+        f"fold{fold}_test_logits_condrestore.npy",
+    ):
+        fpath = exp_dir / suffix
+        if not fpath.exists():
+            raise FileNotFoundError(f"Missing fold inference output: {fpath}")
+        pack_files.append(fpath)
+
+    with tarfile.open(tmp_tar, "w:gz") as tf:
+        for fpath in pack_files:
+            tf.add(fpath, arcname=str(fpath.relative_to(out_root)))
+    tmp_tar.replace(tar_path)
+    print(f"[sync] packed {tar_path} ({tar_path.stat().st_size / 1e6:.2f} MB)", flush=True)
+
+    if delete_ckpt:
+        ckpt_path = ckpt_dir / f"{exp_name}__fold{fold}.pt"
+        ckpt_path.unlink(missing_ok=True)
+    return tar_path
+
+
+def stitch_backbone_local(
+    backbone_key: str,
+    out_root: Path = FULLRES_OUT_ROOT,
+    clean_folds_csv: Path = DEFAULT_CLEAN_FOLDS,
+    ov_folds_csv: Path = DEFAULT_OVEREXPOSED_FOLDS,
+) -> dict:
+    """Stitch 5-fold OOF metrics and average 5-fold dual test TTA arrays locally on CPU."""
+    clean_df, ov_df = ensure_splits(clean_folds_path=clean_folds_csv, overexposed_folds_path=ov_folds_csv)
+    exp_name = f"{backbone_key}__ce__hedged_gamma"
+    exp_dir = out_root / exp_name
+
+    oof = stitch_5fold_oof(exp_dir, clean_df=clean_df, ov_df=ov_df)
+    average_fold_test_tta8_dual(exp_dir)
+    print(
+        f"[OOF] {exp_name} | clean_wf1={oof['clean_oof_weighted_f1']:.4f} "
+        f"macro={oof['clean_oof_macro_f1']:.4f} acc={oof['clean_oof_accuracy']:.4f} "
+        f"ov_raw={oof['overexposed_oof_weighted_f1']:.4f} "
+        f"ov_restored={oof['overexposed_restored_oof_weighted_f1']:.4f}",
+        flush=True,
+    )
     return oof
 
 
@@ -402,12 +489,14 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--cache-models", action="store_true")
     parser.add_argument("--train-fold", action="store_true")
+    parser.add_argument("--infer-fold", action="store_true")
+    parser.add_argument("--stitch-local", action="store_true")
     parser.add_argument("--stitch-and-infer", action="store_true")
     parser.add_argument("--ensemble-local", action="store_true")
     parser.add_argument("--backbone", choices=FULLRES_BACKBONE_ORDER, default=None)
     parser.add_argument("--fold", type=int, default=0)
     parser.add_argument("--num-workers", type=int, default=4)
-    parser.add_argument("--infer-batch-size", type=int, default=64)
+    parser.add_argument("--infer-batch-size", type=int, default=128)
     parser.add_argument("--force", action="store_true")
     return parser.parse_args(argv)
 
@@ -428,6 +517,21 @@ def main() -> None:
             force=args.force,
         )
         return
+    if args.infer_fold:
+        if not args.backbone:
+            raise SystemExit("--infer-fold requires --backbone")
+        infer_and_pack_fold(
+            backbone_key=args.backbone,
+            fold=args.fold,
+            infer_batch_size=args.infer_batch_size,
+            force=args.force,
+        )
+        return
+    if args.stitch_local:
+        if not args.backbone:
+            raise SystemExit("--stitch-local requires --backbone")
+        stitch_backbone_local(backbone_key=args.backbone)
+        return
     if args.stitch_and_infer:
         if not args.backbone:
             raise SystemExit("--stitch-and-infer requires --backbone")
@@ -440,7 +544,9 @@ def main() -> None:
     if args.ensemble_local:
         ensemble_local()
         return
-    raise SystemExit("Specify one of --cache-models, --train-fold, --stitch-and-infer, or --ensemble-local")
+    raise SystemExit(
+        "Specify one of --cache-models, --train-fold, --infer-fold, --stitch-local, --stitch-and-infer, or --ensemble-local"
+    )
 
 
 if __name__ == "__main__":

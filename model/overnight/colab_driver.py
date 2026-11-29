@@ -21,7 +21,7 @@ from pathlib import Path
 
 from model.overnight import REPO_ROOT
 from model.overnight.backbones import FULLRES_BACKBONE_ORDER
-from model.overnight.run_fullres_hedged import FULLRES_OUT_ROOT, ensemble_local
+from model.overnight.run_fullres_hedged import FULLRES_OUT_ROOT, ensemble_local, stitch_backbone_local
 
 DEFAULT_SESSION = "fullres-291126"
 REMOTE_WORK = "/content/work"
@@ -113,33 +113,31 @@ def get_cu_balance() -> float | None:
 def _session_exists(session: str) -> bool:
     res = _run_cmd(["colab", "sessions"], check=False, timeout=45)
     text = (res.stdout or "") + "\n" + (res.stderr or "")
-    return re.search(rf"(^|\s){re.escape(session)}(\s|$)", text, flags=re.MULTILINE) is not None
+    return re.search(rf"(^|[\s\[]){re.escape(session)}([\s\]]|$)", text, flags=re.MULTILINE) is not None
 
 
 def provision_session(session: str, preferred_gpu: str, log_path: Path) -> str:
-    """Reuse an active session or provision A100 (--high-mem -> standard) -> L4."""
+    """Reuse an active session or provision across fast/fallback GPUs (A100 -> H100 -> G4 -> L4)."""
     if _session_exists(session):
         _log(f"Reusing existing Colab session '{session}'", log_path)
         return session
 
-    attempts = [
-        (["colab", "new", "-s", session, "--gpu", preferred_gpu, "--high-mem"], f"{preferred_gpu} --high-mem"),
-        (["colab", "new", "-s", session, "--gpu", preferred_gpu], preferred_gpu),
-        (["colab", "new", "-s", session, "--gpu", "L4"], "L4 fallback"),
-    ]
-    if preferred_gpu.upper() == "L4":
-        attempts = [attempts[1]]
+    pref = preferred_gpu.upper()
+    if pref in ("L4", "T4", "G4", "H100"):
+        order = [pref] if pref == "L4" else [pref, "L4"]
+    else:
+        order = [pref, "H100", "G4", "L4"]
 
     last_err = ""
-    for cmd, desc in attempts:
+    for gpu in order:
+        desc = f"{gpu} fallback" if gpu != order[0] else gpu
         _log(f"Provisioning Colab session '{session}' ({desc})...", log_path)
-        res = _run_cmd(cmd, check=False, timeout=180)
+        res = _run_cmd(["colab", "new", "-s", session, "--gpu", gpu], check=False, timeout=90)
         if res.returncode == 0:
             _log(f"Provisioned '{session}' ({desc}) successfully.", log_path)
             return session
         last_err = ((res.stdout or "") + "\n" + (res.stderr or "")).strip()
         _log(f"Provision attempt ({desc}) failed: {last_err[-300:]}", log_path)
-        # Clean up half-registered session if needed
         _run_cmd(["colab", "stop", "-s", session], check=False, timeout=60)
 
     raise RuntimeError(f"Failed to provision Colab GPU session '{session}': {last_err}")
@@ -606,6 +604,23 @@ if rc != 0:
     )
 
 
+def _fold_done_locally(backbone_key: str, fold: int, out_root: Path = FULLRES_OUT_ROOT) -> bool:
+    edir = out_root / f"{backbone_key}__ce__hedged_gamma"
+    fdir = edir / f"fold{fold}"
+    req = (
+        fdir / "metrics.json",
+        fdir / "val_clean_probs_tta8.npy",
+        fdir / "val_clean_logits_tta8.npy",
+        fdir / "val_overexposed_probs_tta8.npy",
+        fdir / "val_overexposed_restored_probs_tta8.npy",
+        edir / f"fold{fold}_test_probs.npy",
+        edir / f"fold{fold}_test_logits.npy",
+        edir / f"fold{fold}_test_probs_condrestore.npy",
+        edir / f"fold{fold}_test_logits_condrestore.npy",
+    )
+    return all(p.exists() for p in req)
+
+
 def _backbone_done_locally(backbone_key: str, out_root: Path = FULLRES_OUT_ROOT) -> bool:
     edir = out_root / f"{backbone_key}__ce__hedged_gamma"
     req = (
@@ -629,13 +644,19 @@ def run_colab_overnight(
     min_cu_balance: float = 60.0,
     max_hours: float = 12.0,
     num_workers: int = 4,
-    infer_batch_size: int = 64,
+    infer_batch_size: int = 128,
     force: bool = False,
 ) -> dict:
-    """Orchestrate full-resolution hedged training across Colab folds, sync compact outputs, and ensemble locally."""
+    """Orchestrate full-res hedged 5-fold CV on Colab with per-fold sync, then stitch & ensemble locally."""
     t_start = time.perf_counter()
     FULLRES_OUT_ROOT.mkdir(parents=True, exist_ok=True)
     log_path = FULLRES_OUT_ROOT / "colab_driver.log"
+
+    if not force:
+        for bkey in backbones:
+            if not _backbone_done_locally(bkey) and all(_fold_done_locally(bkey, f) for f in range(5)):
+                _log(f"All 5 folds already present locally for {bkey}; stitching locally.", log_path)
+                stitch_backbone_local(bkey)
 
     pending_backbones = [b for b in backbones if force or not _backbone_done_locally(b)]
     if not pending_backbones:
@@ -652,12 +673,15 @@ def run_colab_overnight(
         raise RuntimeError(f"CU balance {cu_now:.2f} below floor {min_cu_balance:.2f}; aborting before VM creation.")
 
     provision_session(session, preferred_gpu=preferred_gpu, log_path=log_path)
+    stop_requested = False
     try:
         sync_code_and_dataset(session, log_path=log_path)
         _log("Pre-caching pretrained weights on Colab VM...", log_path)
         _run_remote_cli(session, ["--cache-models"], job_name="cache_models", max_wall_sec=1200, poll_interval=15)
 
         for bkey in pending_backbones:
+            if stop_requested:
+                break
             elapsed_h = (time.perf_counter() - t_start) / 3600.0
             cu_now = get_cu_balance()
             if elapsed_h >= max_hours:
@@ -669,6 +693,21 @@ def run_colab_overnight(
 
             _log(f"=== Remote 5-Fold Hedged Full-Res: {bkey} (CU={cu_now}, elapsed={elapsed_h:.2f}h) ===", log_path)
             for fold in range(5):
+                if not force and _fold_done_locally(bkey, fold):
+                    _log(f"  [local] {bkey} fold {fold} already synced; skipping.", log_path)
+                    continue
+
+                elapsed_h = (time.perf_counter() - t_start) / 3600.0
+                cu_now = get_cu_balance()
+                if elapsed_h >= max_hours:
+                    _log(f"Time cap reached ({elapsed_h:.2f}h >= {max_hours:.1f}h); stopping before {bkey} fold {fold}.", log_path)
+                    stop_requested = True
+                    break
+                if cu_now is not None and cu_now < min_cu_balance:
+                    _log(f"CU floor reached ({cu_now:.2f} < {min_cu_balance:.2f}); stopping before {bkey} fold {fold}.", log_path)
+                    stop_requested = True
+                    break
+
                 t_f = time.perf_counter()
                 cli = ["--train-fold", "--backbone", bkey, "--fold", str(fold), "--num-workers", str(num_workers)]
                 if force:
@@ -695,11 +734,11 @@ print(
                     timeout=60,
                 )
                 m_metrics = re.search(r"FOLD_METRICS clean=([0-9.]+) ov_raw=(\S+) ov_rest=(\S+)", check_out)
-                fold_min = (time.perf_counter() - t_f) / 60.0
+                train_min = (time.perf_counter() - t_f) / 60.0
                 if m_metrics:
                     c_wf1, ov_raw, ov_rest = m_metrics.group(1), m_metrics.group(2), m_metrics.group(3)
                     _log(
-                        f"  [VM] {bkey} fold {fold} finished in {fold_min:.1f}m | "
+                        f"  [VM] {bkey} fold {fold} trained in {train_min:.1f}m | "
                         f"clean_wf1={c_wf1} ov_raw={ov_raw} ov_rest={ov_rest}",
                         log_path,
                     )
@@ -708,39 +747,58 @@ print(
                             f"Fold 0 Clean Val WF1 collapsed to {c_wf1} (< 0.78) on {bkey}; halting to investigate."
                         )
                 else:
-                    _log(f"  [VM] {bkey} fold {fold} finished in {fold_min:.1f}m", log_path)
+                    _log(f"  [VM] {bkey} fold {fold} trained in {train_min:.1f}m", log_path)
 
-            _log(f"  [VM] Stitching OOF + Dual 8x TTA test inference for {bkey}...", log_path)
-            inf_cli = ["--stitch-and-infer", "--backbone", bkey, "--infer-batch-size", str(infer_batch_size)]
-            if force:
-                inf_cli.append("--force")
-            _run_remote_cli(
-                session,
-                inf_cli,
-                job_name=f"infer_{bkey}",
-                max_wall_sec=3600,
-                poll_interval=20,
-            )
+                t_inf = time.perf_counter()
+                inf_cli = [
+                    "--infer-fold",
+                    "--backbone",
+                    bkey,
+                    "--fold",
+                    str(fold),
+                    "--infer-batch-size",
+                    str(infer_batch_size),
+                ]
+                if force:
+                    inf_cli.append("--force")
+                _run_remote_cli(
+                    session,
+                    inf_cli,
+                    job_name=f"infer_{bkey}_f{fold}",
+                    max_wall_sec=3600,
+                    poll_interval=20,
+                )
 
-            local_tar = FULLRES_OUT_ROOT / f"sync_{bkey}.tar.gz"
-            remote_tar = f"{REMOTE_WORK}/artifacts/overnight_291126/sync_{bkey}.tar.gz"
-            _log(f"  Downloading {remote_tar} -> {local_tar}...", log_path)
-            _download_with_retry(session, remote_tar, local_tar, retries=3, timeout=300)
-            with tarfile.open(local_tar, "r:gz") as tf:
-                tf.extractall(FULLRES_OUT_ROOT)
-            if not _backbone_done_locally(bkey):
-                raise RuntimeError(f"Downloaded archive for {bkey} missing expected OOF/test arrays.")
-            _log(f"  Verified local sync for {bkey}; cleaning VM checkpoints...", log_path)
+                local_tar = FULLRES_OUT_ROOT / f"sync_{bkey}_fold{fold}.tar.gz"
+                remote_tar = f"{REMOTE_WORK}/artifacts/overnight_291126/sync_{bkey}_fold{fold}.tar.gz"
+                _download_with_retry(session, remote_tar, local_tar, retries=3, timeout=300)
+                with tarfile.open(local_tar, "r:gz") as tf:
+                    tf.extractall(FULLRES_OUT_ROOT)
+                local_tar.unlink(missing_ok=True)
+                if not _fold_done_locally(bkey, fold):
+                    raise RuntimeError(f"Downloaded archive for {bkey} fold {fold} missing expected outputs.")
+                exec_py(
+                    session,
+                    f"import os\nif os.path.exists({remote_tar!r}): os.remove({remote_tar!r})\n",
+                    timeout=30,
+                    max_retries=2,
+                )
+                _log(
+                    f"  [sync] {bkey} fold {fold} inferred+synced in {(time.perf_counter() - t_inf)/60:.1f}m",
+                    log_path,
+                )
 
-            exec_py(
-                session,
-                f"""
-import shutil
-shutil.rmtree('{REMOTE_WORK}/artifacts/checkpoints/overnight_291126/{bkey}__ce__hedged_gamma', ignore_errors=True)
-print('Cleaned checkpoints for {bkey}')
-""",
-                timeout=60,
-            )
+            if all(_fold_done_locally(bkey, f) for f in range(5)):
+                oof = stitch_backbone_local(bkey)
+                if not _backbone_done_locally(bkey):
+                    raise RuntimeError(f"Local stitching failed to produce complete artifacts for {bkey}.")
+                _log(
+                    f"  [OOF] {bkey} complete | clean_wf1={oof['clean_oof_weighted_f1']:.4f} "
+                    f"macro={oof['clean_oof_macro_f1']:.4f} "
+                    f"ov_raw={oof['overexposed_oof_weighted_f1']:.4f} "
+                    f"ov_restored={oof['overexposed_restored_oof_weighted_f1']:.4f}",
+                    log_path,
+                )
     finally:
         _log(f"Stopping Colab session '{session}'...", log_path)
         for attempt in range(1, 3):
@@ -751,7 +809,16 @@ print('Cleaned checkpoints for {bkey}')
         cu_end = get_cu_balance()
         _log(f"Colab session stopped | remaining CU balance={cu_end}", log_path)
 
-    _log("Running local ensembling and verified submission export...", log_path)
+    for bkey in backbones:
+        if not _backbone_done_locally(bkey) and all(_fold_done_locally(bkey, f) for f in range(5)):
+            stitch_backbone_local(bkey)
+
+    completed_backbones = [b for b in backbones if _backbone_done_locally(b)]
+    if not completed_backbones:
+        _log("No completed backbones available locally; skipping ensemble_local().", log_path)
+        return {}
+
+    _log(f"Running local ensembling across {completed_backbones} and exporting verified submissions...", log_path)
     report = ensemble_local()
     _log(
         f"DONE | Raw Clean OOF={report['ensemble_oof']['weighted_f1']:.4f} "
@@ -771,7 +838,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--min-cu-balance", type=float, default=60.0)
     parser.add_argument("--max-hours", type=float, default=12.0)
     parser.add_argument("--num-workers", type=int, default=4)
-    parser.add_argument("--infer-batch-size", type=int, default=64)
+    parser.add_argument("--infer-batch-size", type=int, default=128)
     parser.add_argument("--force", action="store_true")
     return parser.parse_args(argv)
 
