@@ -497,32 +497,31 @@ def _verify_remote_splits(session: str, log_path: Path) -> None:
     """Verify remote clean_folds & overexposed_folds match local SHA256 before & after ensure_splits()."""
     local_clean_sha = _sha256_file(REPO_ROOT / "artifacts" / "dataset" / "clean_folds.csv")
     local_ov_sha = _sha256_file(REPO_ROOT / "artifacts" / "dataset" / "overexposed_folds.csv")
-    out = exec_py(
-        session,
-        f"""
+    remote_code = f"""
 import hashlib, os, sys
 from pathlib import Path
 if {REMOTE_WORK!r} not in sys.path:
     sys.path.insert(0, {REMOTE_WORK!r})
 os.chdir({REMOTE_WORK!r})
-clean_p = Path('artifacts/dataset/clean_folds.csv')
-ov_p = Path('artifacts/dataset/overexposed_folds.csv')
+expected_clean = {local_clean_sha!r}
+expected_ov = {local_ov_sha!r}
+clean_p = Path("artifacts/dataset/clean_folds.csv")
+ov_p = Path("artifacts/dataset/overexposed_folds.csv")
 def sha(p):
     return hashlib.sha256(p.read_bytes()).hexdigest()
 c0, o0 = sha(clean_p), sha(ov_p)
-assert c0 == {local_clean_sha!r}, f'clean_folds.csv hash mismatch before ensure_splits: {{c0}} != {local_clean_sha!r}'
-assert o0 == {local_ov_sha!r}, f'overexposed_folds.csv hash mismatch before ensure_splits: {{o0}} != {local_ov_sha!r}'
+assert c0 == expected_clean, f"clean_folds.csv hash mismatch before ensure_splits: {{c0}} != {{expected_clean}}"
+assert o0 == expected_ov, f"overexposed_folds.csv hash mismatch before ensure_splits: {{o0}} != {{expected_ov}}"
 from model.overnight.splits import ensure_splits
 clean_df, ov_df = ensure_splits()
 c1, o1 = sha(clean_p), sha(ov_p)
-assert c1 == {local_clean_sha!r}, f'clean_folds.csv mutated by ensure_splits: {{c1}} != {local_clean_sha!r}'
-assert o1 == {local_ov_sha!r}, f'overexposed_folds.csv mutated by ensure_splits: {{o1}} != {local_ov_sha!r}'
-clean_counts = {{int(k): int(v) for k, v in sorted(clean_df['fold'].value_counts().to_dict().items())}}
-ov_counts = {{int(k): int(v) for k, v in sorted(ov_df['matched_fold'].value_counts().to_dict().items())}}
-print(f'SPLITS_VERIFIED clean_counts={{clean_counts}} ov_counts={{ov_counts}}', flush=True)
-""",
-        timeout=90,
-    )
+assert c1 == expected_clean, f"clean_folds.csv mutated by ensure_splits: {{c1}} != {{expected_clean}}"
+assert o1 == expected_ov, f"overexposed_folds.csv mutated by ensure_splits: {{o1}} != {{expected_ov}}"
+clean_counts = {{int(k): int(v) for k, v in sorted(clean_df["fold"].value_counts().to_dict().items())}}
+ov_counts = {{int(k): int(v) for k, v in sorted(ov_df["matched_fold"].value_counts().to_dict().items())}}
+print(f"SPLITS_VERIFIED clean_counts={{clean_counts}} ov_counts={{ov_counts}}", flush=True)
+"""
+    out = exec_py(session, remote_code, timeout=90)
     verified_line = next((line.strip() for line in out.splitlines() if "SPLITS_VERIFIED" in line), "")
     if not verified_line:
         raise RuntimeError(f"Remote split verification missing SPLITS_VERIFIED output:\n{out[-1000:]}")
