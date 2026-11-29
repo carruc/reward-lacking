@@ -91,6 +91,7 @@ def _build_kaggle_bundle(tar_path: Path) -> Path:
         REPO_ROOT / "model",
         REPO_ROOT / "pyproject.toml",
         REPO_ROOT / "artifacts" / "dataset" / "clean_folds.csv",
+        REPO_ROOT / "artifacts" / "dataset" / "dropped_samples.csv",
         REPO_ROOT / "artifacts" / "dataset" / "overexposed_folds.csv",
     ]
     with tarfile.open(tar_path, "w:gz") as tf:

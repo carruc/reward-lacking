@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import base64
 import codecs
+import hashlib
 import json
 import os
 import re
@@ -200,6 +201,7 @@ def _build_code_bundle(tar_path: Path) -> None:
         REPO_ROOT / "model",
         REPO_ROOT / "pyproject.toml",
         REPO_ROOT / "artifacts" / "dataset" / "clean_folds.csv",
+        REPO_ROOT / "artifacts" / "dataset" / "dropped_samples.csv",
         REPO_ROOT / "artifacts" / "dataset" / "overexposed_folds.csv",
         REPO_ROOT / "artifacts" / "dataset" / "sample_submission.csv",
         REPO_ROOT / "artifacts" / "dataset" / "train.csv",
@@ -461,6 +463,46 @@ elif done is None and not alive and os.path.exists(spawn_p):
             time.sleep(poll_interval)
 
 
+def _sha256_file(path: Path) -> str:
+    return hashlib.sha256(path.read_bytes()).hexdigest()
+
+
+def _verify_remote_splits(session: str, log_path: Path) -> None:
+    """Verify remote clean_folds & overexposed_folds match local SHA256 before & after ensure_splits()."""
+    local_clean_sha = _sha256_file(REPO_ROOT / "artifacts" / "dataset" / "clean_folds.csv")
+    local_ov_sha = _sha256_file(REPO_ROOT / "artifacts" / "dataset" / "overexposed_folds.csv")
+    out = exec_py(
+        session,
+        f"""
+import hashlib, os, sys
+from pathlib import Path
+if {REMOTE_WORK!r} not in sys.path:
+    sys.path.insert(0, {REMOTE_WORK!r})
+os.chdir({REMOTE_WORK!r})
+clean_p = Path('artifacts/dataset/clean_folds.csv')
+ov_p = Path('artifacts/dataset/overexposed_folds.csv')
+def sha(p):
+    return hashlib.sha256(p.read_bytes()).hexdigest()
+c0, o0 = sha(clean_p), sha(ov_p)
+assert c0 == {local_clean_sha!r}, f'clean_folds.csv hash mismatch before ensure_splits: {{c0}} != {local_clean_sha!r}'
+assert o0 == {local_ov_sha!r}, f'overexposed_folds.csv hash mismatch before ensure_splits: {{o0}} != {local_ov_sha!r}'
+from model.overnight.splits import ensure_splits
+clean_df, ov_df = ensure_splits()
+c1, o1 = sha(clean_p), sha(ov_p)
+assert c1 == {local_clean_sha!r}, f'clean_folds.csv mutated by ensure_splits: {{c1}} != {local_clean_sha!r}'
+assert o1 == {local_ov_sha!r}, f'overexposed_folds.csv mutated by ensure_splits: {{o1}} != {local_ov_sha!r}'
+clean_counts = {{int(k): int(v) for k, v in sorted(clean_df['fold'].value_counts().to_dict().items())}}
+ov_counts = {{int(k): int(v) for k, v in sorted(ov_df['matched_fold'].value_counts().to_dict().items())}}
+print(f'SPLITS_VERIFIED clean_counts={{clean_counts}} ov_counts={{ov_counts}}', flush=True)
+""",
+        timeout=90,
+    )
+    verified_line = next((line.strip() for line in out.splitlines() if "SPLITS_VERIFIED" in line), "")
+    if not verified_line:
+        raise RuntimeError(f"Remote split verification missing SPLITS_VERIFIED output:\n{out[-1000:]}")
+    _log(verified_line, log_path)
+
+
 def sync_code_and_dataset(
     session: str,
     log_path: Path,
@@ -505,7 +547,7 @@ print('Extracted code bundle to {REMOTE_WORK}')
         timeout=120,
     )
 
-    # Check if dataset images are already extracted on VM
+    dataset_ready = False
     if not skip_dataset_check:
         probe = exec_py(
             session,
@@ -518,52 +560,53 @@ print('DATASET_READY=' + ('1' if ok else '0'))
         )
         if "DATASET_READY=1" in probe:
             _log("Dataset already present on VM; skipping dataset.zip upload.", log_path)
-            return
+            dataset_ready = True
 
-    zip_path = REPO_ROOT / "artifacts" / "dataset.zip"
-    if not zip_path.exists():
-        raise FileNotFoundError(f"Missing {zip_path}; cannot upload dataset to Colab.")
+    if not dataset_ready:
+        zip_path = REPO_ROOT / "artifacts" / "dataset.zip"
+        if not zip_path.exists():
+            raise FileNotFoundError(f"Missing {zip_path}; cannot upload dataset to Colab.")
 
-    n_chunks = (zip_path.stat().st_size + CHUNK_SIZE_BYTES - 1) // CHUNK_SIZE_BYTES
-    expected_names = [f"dataset.zip.part_{idx:03d}" for idx in range(n_chunks)]
-    existing = _list_remote_dir(session, "/content/upload_chunks")
-    pending_indices = [idx for idx, name in enumerate(expected_names) if name not in existing]
-    _log(
-        f"Dataset chunks on VM: {len(existing)}/{n_chunks} present ({len(pending_indices)} pending)...",
-        log_path,
-    )
+        n_chunks = (zip_path.stat().st_size + CHUNK_SIZE_BYTES - 1) // CHUNK_SIZE_BYTES
+        expected_names = [f"dataset.zip.part_{idx:03d}" for idx in range(n_chunks)]
+        existing = _list_remote_dir(session, "/content/upload_chunks")
+        pending_indices = [idx for idx, name in enumerate(expected_names) if name not in existing]
+        _log(
+            f"Dataset chunks on VM: {len(existing)}/{n_chunks} present ({len(pending_indices)} pending)...",
+            log_path,
+        )
 
-    chunk_dir = Path(tempfile.mkdtemp(prefix="ds_chunks_291126_")) if pending_indices else None
-    try:
-        if pending_indices and chunk_dir is not None:
-            pending_set = set(pending_indices)
-            pending_files: list[Path] = []
-            with zip_path.open("rb") as f:
-                for idx in range(n_chunks):
-                    buf = f.read(CHUNK_SIZE_BYTES)
-                    if idx in pending_set:
-                        cpath = chunk_dir / expected_names[idx]
-                        cpath.write_bytes(buf)
-                        pending_files.append(cpath)
+        chunk_dir = Path(tempfile.mkdtemp(prefix="ds_chunks_291126_")) if pending_indices else None
+        try:
+            if pending_indices and chunk_dir is not None:
+                pending_set = set(pending_indices)
+                pending_files: list[Path] = []
+                with zip_path.open("rb") as f:
+                    for idx in range(n_chunks):
+                        buf = f.read(CHUNK_SIZE_BYTES)
+                        if idx in pending_set:
+                            cpath = chunk_dir / expected_names[idx]
+                            cpath.write_bytes(buf)
+                            pending_files.append(cpath)
 
-            t_up = time.perf_counter()
-            done_cnt = 0
-            with ThreadPoolExecutor(max_workers=max(1, int(upload_workers))) as pool:
-                futs = {
-                    pool.submit(_upload_with_retry, session, c, f"/content/upload_chunks/{c.name}"): c.name
-                    for c in pending_files
-                }
-                for fut in as_completed(futs):
-                    fut.result()
-                    done_cnt += 1
-                    if done_cnt % 15 == 0 or done_cnt == len(pending_files):
-                        _log(f"  uploaded chunks: {done_cnt}/{len(pending_files)} ({time.perf_counter() - t_up:.1f}s)", log_path)
+                t_up = time.perf_counter()
+                done_cnt = 0
+                with ThreadPoolExecutor(max_workers=max(1, int(upload_workers))) as pool:
+                    futs = {
+                        pool.submit(_upload_with_retry, session, c, f"/content/upload_chunks/{c.name}"): c.name
+                        for c in pending_files
+                    }
+                    for fut in as_completed(futs):
+                        fut.result()
+                        done_cnt += 1
+                        if done_cnt % 15 == 0 or done_cnt == len(pending_files):
+                            _log(f"  uploaded chunks: {done_cnt}/{len(pending_files)} ({time.perf_counter() - t_up:.1f}s)", log_path)
 
-        _log("Reassembling and unzipping dataset on VM (detached)...", log_path)
-        exec_detached_py(
-            session,
-            job_name="unzip_dataset",
-            code=f"""
+            _log("Reassembling and unzipping dataset on VM (detached)...", log_path)
+            exec_detached_py(
+                session,
+                job_name="unzip_dataset",
+                code=f"""
 import glob, os, shutil, tarfile, zipfile
 parts = sorted(glob.glob('/content/upload_chunks/dataset.zip.part_*'))
 assert len(parts) == {n_chunks}, f'Expected {n_chunks} chunks, got {{len(parts)}}'
@@ -584,12 +627,14 @@ n_test = len(glob.glob('{REMOTE_WORK}/artifacts/dataset/test/*.png'))
 print(f'Unzipped dataset: train={{n_train}}, test={{n_test}}', flush=True)
 assert n_train == 4328 and n_test == 14736
 """,
-            max_wall_sec=900,
-            poll_interval=10,
-        )
-    finally:
-        if chunk_dir is not None:
-            shutil.rmtree(chunk_dir, ignore_errors=True)
+                max_wall_sec=900,
+                poll_interval=10,
+            )
+        finally:
+            if chunk_dir is not None:
+                shutil.rmtree(chunk_dir, ignore_errors=True)
+
+    _verify_remote_splits(session, log_path)
 
 
 def _run_remote_cli(
