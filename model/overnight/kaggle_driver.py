@@ -5,22 +5,26 @@ from __future__ import annotations
 import argparse
 import base64
 import json
+import os
 import re
 import shutil
 import subprocess
+import sys
 import tarfile
 import tempfile
 import time
+from collections.abc import Callable
 from datetime import datetime
 from pathlib import Path
 
 from model.overnight import REPO_ROOT
-from model.overnight.backbones import FULLRES_BACKBONE_ORDER
+from model.overnight.backbones import FULLRES_BACKBONE_ORDER, get_backbone_spec
 from model.overnight.run_fullres_hedged import FULLRES_OUT_ROOT, stitch_backbone_local
 
 DEFAULT_KAGGLE_USER = "pietrocarrucciu"
 DEFAULT_COMPETITION = "an2dl2627"
 DEFAULT_DATASET_SLUG = "spaghetti-an2dl2627-dataset"
+DEFAULT_OFFLINE_DATASET_SLUG = "spaghetti-offline-weights"
 DEFAULT_ACCELERATOR = "NvidiaTeslaT4"
 
 _KERNEL_SHORT_SLUGS = {
@@ -197,6 +201,23 @@ def _link_dataset() -> None:
     assert (ds_dir / "overexposed_folds.csv").is_file()
 
 
+def _setup_offline_cache() -> None:
+    os.environ["HF_HOME"] = str(HF_CACHE_DIR)
+    os.environ["HF_HUB_OFFLINE"] = "1"
+    os.environ["TRANSFORMERS_OFFLINE"] = "1"
+    input_root = Path("/kaggle/input")
+    hits = sorted(input_root.rglob("offline_bundle.tar.bin")) if input_root.exists() else []
+    if not hits:
+        raise FileNotFoundError("Could not locate offline_bundle.tar.bin under /kaggle/input")
+    HF_CACHE_DIR.mkdir(parents=True, exist_ok=True)
+    with tarfile.open(hits[0], "r:") as tf:
+        if sys.version_info >= (3, 12):
+            tf.extractall(HF_CACHE_DIR, filter="fully_trusted")
+        else:
+            tf.extractall(HF_CACHE_DIR)
+    print(f"[setup] Extracted offline cache from {{hits[0]}} into {{HF_CACHE_DIR}}", flush=True)
+
+
 def _ensure_deps() -> None:
     need_timm = False
     try:
@@ -207,7 +228,23 @@ def _ensure_deps() -> None:
     except Exception:
         need_timm = True
     if need_timm:
-        subprocess.check_call([sys.executable, "-m", "pip", "install", "-q", "timm>=1.0.31"])
+        wheels_dir = HF_CACHE_DIR / "wheels"
+        if not wheels_dir.exists():
+            raise FileNotFoundError(f"Offline wheels directory missing: {{wheels_dir}}")
+        subprocess.check_call(
+            [
+                sys.executable,
+                "-m",
+                "pip",
+                "install",
+                "-q",
+                "--no-index",
+                "--no-deps",
+                "--find-links",
+                str(wheels_dir),
+                "timm",
+            ]
+        )
 
     import torch
     import timm
@@ -220,6 +257,8 @@ def _base_env(gpu_id: str | None = None) -> dict[str, str]:
     env["PYTHONUNBUFFERED"] = "1"
     env["PYTHONPATH"] = str(WORK_DIR)
     env["HF_HOME"] = str(HF_CACHE_DIR)
+    env["HF_HUB_OFFLINE"] = "1"
+    env["TRANSFORMERS_OFFLINE"] = "1"
     env.setdefault("PYTORCH_CUDA_ALLOC_CONF", "expandable_segments:True")
     if gpu_id is not None:
         env["CUDA_VISIBLE_DEVICES"] = str(gpu_id)
@@ -251,6 +290,7 @@ def main() -> None:
     HF_CACHE_DIR.mkdir(parents=True, exist_ok=True)
     _extract_code()
     _link_dataset()
+    _setup_offline_cache()
     _ensure_deps()
 
     import torch
@@ -373,13 +413,14 @@ def _is_concurrency_refusal(text: str) -> bool:
     return any(m in low for m in markers)
 
 
-def ensure_kaggle_dataset(
-    username: str = DEFAULT_KAGGLE_USER,
-    dataset_slug: str = DEFAULT_DATASET_SLUG,
+def _create_and_wait_kaggle_dataset(
+    username: str,
+    slug: str,
+    stage_payload_fn: Callable[[Path], str],
     log_path: Path | None = None,
 ) -> str:
-    """Create a private Kaggle Dataset from ``artifacts/dataset.zip`` if not already ready."""
-    ref = f"{username}/{dataset_slug}"
+    """Ensure a private Kaggle Dataset exists and wait until Kaggle reports it ready."""
+    ref = f"{username}/{slug}"
     st = _run_kaggle(["datasets", "status", ref], timeout=60)
     st_text = ((st.stdout or "") + "\n" + (st.stderr or "")).strip()
     if st.returncode == 0 and "ready" in st_text.lower():
@@ -387,22 +428,15 @@ def ensure_kaggle_dataset(
             _log(f"Kaggle dataset {ref} already ready.", log_path)
         return ref
 
-    zip_path = REPO_ROOT / "artifacts" / "dataset.zip"
-    if not zip_path.exists():
-        raise FileNotFoundError(f"Missing {zip_path}; cannot create Kaggle dataset {ref}.")
-
     if "pending" not in st_text.lower():
-        if log_path:
-            _log(
-                f"Creating private Kaggle dataset {ref} from {zip_path} ({zip_path.stat().st_size / 1e9:.2f} GB)...",
-                log_path,
-            )
         with tempfile.TemporaryDirectory(prefix="kg_ds_") as tmp:
             stage = Path(tmp)
-            meta = {"title": dataset_slug, "id": ref, "licenses": [{"name": "other"}]}
+            meta = {"title": slug, "id": ref, "licenses": [{"name": "other"}]}
             (stage / "dataset-metadata.json").write_text(json.dumps(meta, indent=2) + "\n", encoding="utf-8")
-            (stage / "dataset.zip").symlink_to(zip_path)
-            res = _run_kaggle(["datasets", "create", "-p", str(stage)], timeout=1200)
+            desc = stage_payload_fn(stage)
+            if log_path:
+                _log(f"Creating private Kaggle dataset {ref} ({desc})...", log_path)
+            res = _run_kaggle(["datasets", "create", "-p", str(stage)], timeout=1800)
             combined = ((res.stdout or "") + "\n" + (res.stderr or "")).strip()
             if log_path:
                 _log(f"kaggle datasets create: {combined}", log_path)
@@ -428,10 +462,130 @@ def ensure_kaggle_dataset(
     raise TimeoutError(f"Timed out waiting for Kaggle dataset {ref} to become ready (last: {last_logged})")
 
 
+def ensure_kaggle_dataset(
+    username: str = DEFAULT_KAGGLE_USER,
+    dataset_slug: str = DEFAULT_DATASET_SLUG,
+    log_path: Path | None = None,
+) -> str:
+    """Create a private Kaggle Dataset from ``artifacts/dataset.zip`` if not already ready."""
+    zip_path = REPO_ROOT / "artifacts" / "dataset.zip"
+    if not zip_path.exists():
+        raise FileNotFoundError(f"Missing {zip_path}; cannot verify or create dataset {username}/{dataset_slug}.")
+
+    def _stage(stage: Path) -> str:
+        (stage / "dataset.zip").symlink_to(zip_path)
+        return f"{zip_path.stat().st_size / 1e9:.2f} GB"
+
+    return _create_and_wait_kaggle_dataset(username, dataset_slug, _stage, log_path=log_path)
+
+
+def build_offline_bundle(backbones: tuple[str, ...], out_tar: Path) -> Path:
+    """Bundle ``timm==1.0.31`` wheel and HF caches for ``backbones``, verify offline, and tar."""
+    out_tar.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(prefix="kg_offline_") as tmp:
+        hf_dir = Path(tmp) / "hf_cache"
+        hf_hub = hf_dir / "hub"
+        blobs_dir = hf_hub / "blobs"
+        wheels_dir = hf_dir / "wheels"
+        blobs_dir.mkdir(parents=True, exist_ok=True)
+        wheels_dir.mkdir(parents=True, exist_ok=True)
+
+        # 1. Pure-Python timm==1.0.31 wheel
+        dl_res = subprocess.run(
+            ["uvx", "--from", "pip", "pip", "download", "--no-deps", "--only-binary=:all:", "timm==1.0.31", "-d", str(wheels_dir)],
+            text=True,
+            capture_output=True,
+            check=False,
+            timeout=180,
+        )
+        if dl_res.returncode != 0 or not list(wheels_dir.glob("timm-*.whl")):
+            raise RuntimeError(f"Failed downloading timm==1.0.31 wheel:\n{dl_res.stdout}\n{dl_res.stderr}")
+
+        # 2. Reuse local HF cache where present, else download missing backbones
+        local_hub = REPO_ROOT / "artifacts" / "hf_cache" / "hub"
+        missing_bkeys: list[str] = []
+        for bkey in backbones:
+            spec = get_backbone_spec(bkey)
+            repo_dir_name = f"models--timm--{spec.timm_name}"
+            src_model = local_hub / repo_dir_name
+            dst_model = hf_hub / repo_dir_name
+            if src_model.exists():
+                shutil.copytree(src_model, dst_model, symlinks=True)
+                copied_blobs = 0
+                for item in src_model.rglob("*"):
+                    if item.is_symlink():
+                        target = item.resolve()
+                        if target.is_file():
+                            dst_blob = blobs_dir / target.name
+                            if not dst_blob.exists():
+                                shutil.copy2(target, dst_blob)
+                                copied_blobs += 1
+                if copied_blobs == 0:
+                    missing_bkeys.append(bkey)
+            else:
+                missing_bkeys.append(bkey)
+
+        if missing_bkeys:
+            dl_env = os.environ.copy()
+            dl_env["HF_HOME"] = str(hf_dir)
+            dl_env.pop("HF_HUB_OFFLINE", None)
+            dl_env["PYTHONPATH"] = str(REPO_ROOT)
+            dl_script = (
+                "from model.overnight.backbones import build_backbone\n"
+                f"for k in {missing_bkeys!r}:\n"
+                "    print('[offline-dl] fetching', k, flush=True)\n"
+                "    m, _, _ = build_backbone(k, pretrained=True, grad_checkpointing=False)\n"
+                "    del m\n"
+            )
+            subprocess.check_call([sys.executable, "-c", dl_script], cwd=str(REPO_ROOT), env=dl_env, timeout=600)
+
+        shutil.rmtree(hf_hub / ".locks", ignore_errors=True)
+
+        # 3. Verify 100% offline loading locally with HF_HUB_OFFLINE=1
+        off_env = os.environ.copy()
+        off_env["HF_HOME"] = str(hf_dir)
+        off_env["HF_HUB_OFFLINE"] = "1"
+        off_env["TRANSFORMERS_OFFLINE"] = "1"
+        off_env["PYTHONPATH"] = str(REPO_ROOT)
+        verify_script = (
+            "from model.overnight.backbones import build_backbone\n"
+            f"for k in {tuple(backbones)!r}:\n"
+            "    m, _, _ = build_backbone(k, pretrained=True, grad_checkpointing=False)\n"
+            "    print('[offline-verify] OK:', k, flush=True)\n"
+            "    del m\n"
+        )
+        subprocess.check_call([sys.executable, "-c", verify_script], cwd=str(REPO_ROOT), env=off_env, timeout=300)
+
+        tmp_tar = out_tar.with_suffix(".tmp")
+        with tarfile.open(tmp_tar, "w", dereference=False) as tf:
+            tf.add(hf_hub, arcname="hub")
+            tf.add(wheels_dir, arcname="wheels")
+        tmp_tar.replace(out_tar)
+    return out_tar
+
+
+def ensure_kaggle_offline_dataset(
+    backbones: tuple[str, ...],
+    username: str = DEFAULT_KAGGLE_USER,
+    offline_slug: str = DEFAULT_OFFLINE_DATASET_SLUG,
+    log_path: Path | None = None,
+) -> str:
+    """Build, locally verify, and upload a private Kaggle dataset of wheels + HF weights."""
+
+    def _stage(stage: Path) -> str:
+        bundle_path = build_offline_bundle(backbones=backbones, out_tar=stage / "offline_bundle.tar.bin")
+        return f"{bundle_path.stat().st_size / 1e9:.2f} GB, backbones={list(backbones)}"
+
+    return _create_and_wait_kaggle_dataset(username, offline_slug, _stage, log_path=log_path)
+
+
 def stage_kaggle_kernel(
     backbone_key: str,
     stage_root: Path,
-    dataset_ref: str = f"{DEFAULT_KAGGLE_USER}/{DEFAULT_DATASET_SLUG}",
+    dataset_refs: list[str] | tuple[str, ...] = (
+        f"{DEFAULT_KAGGLE_USER}/{DEFAULT_DATASET_SLUG}",
+        f"{DEFAULT_KAGGLE_USER}/{DEFAULT_OFFLINE_DATASET_SLUG}",
+    ),
     username: str = DEFAULT_KAGGLE_USER,
     competition: str = DEFAULT_COMPETITION,
     infer_batch_size: int = 64,
@@ -466,8 +620,8 @@ def stage_kaggle_kernel(
         "is_private": True,
         "enable_gpu": True,
         "enable_tpu": False,
-        "enable_internet": True,
-        "dataset_sources": [dataset_ref],
+        "enable_internet": False,
+        "dataset_sources": list(dataset_refs),
         "competition_sources": [],
         "kernel_sources": [],
     }
@@ -481,6 +635,7 @@ def run_kaggle_backbones(
     username: str = DEFAULT_KAGGLE_USER,
     competition: str = DEFAULT_COMPETITION,
     dataset_slug: str = DEFAULT_DATASET_SLUG,
+    offline_dataset_slug: str = DEFAULT_OFFLINE_DATASET_SLUG,
     infer_batch_size: int = 64,
     num_workers: int = 2,
     poll_interval: int = 60,
@@ -508,20 +663,27 @@ def run_kaggle_backbones(
         return {}
 
     dataset_ref = ensure_kaggle_dataset(username=username, dataset_slug=dataset_slug, log_path=log_path)
+    offline_ref = ensure_kaggle_offline_dataset(
+        backbones=tuple(pending),
+        username=username,
+        offline_slug=offline_dataset_slug,
+        log_path=log_path,
+    )
+    dataset_refs = [dataset_ref, offline_ref]
 
     staged: dict[str, tuple[Path, str]] = {}
     for bkey in pending:
         kdir, slug = stage_kaggle_kernel(
             backbone_key=bkey,
             stage_root=stage_root,
-            dataset_ref=dataset_ref,
+            dataset_refs=dataset_refs,
             username=username,
             competition=competition,
             infer_batch_size=infer_batch_size,
             num_workers=num_workers,
         )
         staged[bkey] = (kdir, slug)
-        _log(f"Staged {bkey} -> {slug} ({(kdir / 'main.py').stat().st_size / 1e3:.1f} KB, ds={dataset_ref})", log_path)
+        _log(f"Staged {bkey} -> {slug} ({(kdir / 'main.py').stat().st_size / 1e3:.1f} KB, ds={dataset_refs})", log_path)
 
     active: dict[str, str] = {}
     deferred: list[str] = []
@@ -628,6 +790,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--username", default=DEFAULT_KAGGLE_USER)
     parser.add_argument("--competition", default=DEFAULT_COMPETITION)
     parser.add_argument("--dataset-slug", default=DEFAULT_DATASET_SLUG)
+    parser.add_argument("--offline-dataset-slug", default=DEFAULT_OFFLINE_DATASET_SLUG)
     parser.add_argument("--infer-batch-size", type=int, default=64)
     parser.add_argument("--num-workers", type=int, default=2)
     parser.add_argument("--poll-interval", type=int, default=60)
@@ -645,6 +808,7 @@ def main() -> None:
         username=args.username,
         competition=args.competition,
         dataset_slug=args.dataset_slug,
+        offline_dataset_slug=args.offline_dataset_slug,
         infer_batch_size=args.infer_batch_size,
         num_workers=args.num_workers,
         poll_interval=args.poll_interval,
