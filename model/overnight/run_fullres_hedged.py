@@ -494,6 +494,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--stitch-and-infer", action="store_true")
     parser.add_argument("--ensemble-local", action="store_true")
     parser.add_argument("--backbone", choices=FULLRES_BACKBONE_ORDER, default=None)
+    parser.add_argument("--backbones", nargs="+", choices=FULLRES_BACKBONE_ORDER, default=None)
     parser.add_argument("--fold", type=int, default=0)
     parser.add_argument("--num-workers", type=int, default=4)
     parser.add_argument("--infer-batch-size", type=int, default=128)
@@ -505,7 +506,7 @@ def main() -> None:
     """CLI entry point."""
     args = parse_args()
     if args.cache_models:
-        cache_fullres_models()
+        cache_fullres_models(tuple(args.backbones) if args.backbones else FULLRES_BACKBONE_ORDER)
         return
     if args.train_fold:
         if not args.backbone:

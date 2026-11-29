@@ -26,6 +26,13 @@ from model.overnight.run_fullres_hedged import FULLRES_OUT_ROOT, ensemble_local,
 DEFAULT_SESSION = "fullres-291126"
 REMOTE_WORK = "/content/work"
 CHUNK_SIZE_BYTES = 24 * 1024 * 1024
+_COLAB_CONFIG: str | None = None
+
+
+def _colab_cmd(*subargs: str) -> list[str]:
+    if _COLAB_CONFIG:
+        return ["colab", "--config", _COLAB_CONFIG, *subargs]
+    return ["colab", *subargs]
 
 
 def _log(msg: str, log_path: Path) -> None:
@@ -104,14 +111,14 @@ def _is_transient_colab_error(output: str) -> bool:
 
 def get_cu_balance() -> float | None:
     """Query remaining Colab compute units via ``colab usage``."""
-    res = _run_cmd(["colab", "usage"], check=False, timeout=45)
+    res = _run_cmd(_colab_cmd("usage"), check=False, timeout=45)
     text = (res.stdout or "") + "\n" + (res.stderr or "")
     m = re.search(r"Current balance:\s*([0-9]+(?:\.[0-9]+)?)", text)
     return float(m.group(1)) if m else None
 
 
 def _session_exists(session: str) -> bool:
-    res = _run_cmd(["colab", "sessions"], check=False, timeout=45)
+    res = _run_cmd(_colab_cmd("sessions"), check=False, timeout=45)
     text = (res.stdout or "") + "\n" + (res.stderr or "")
     return re.search(rf"(^|[\s\[]){re.escape(session)}([\s\]]|$)", text, flags=re.MULTILINE) is not None
 
@@ -134,13 +141,13 @@ def provision_session(session: str, preferred_gpu: str, log_path: Path) -> str:
     for gpu in order:
         desc = f"{gpu} fallback" if gpu != order[0] else gpu
         _log(f"Provisioning Colab session '{session}' ({desc})...", log_path)
-        res = _run_cmd(["colab", "new", "-s", session, "--gpu", gpu], check=False, timeout=240)
+        res = _run_cmd(_colab_cmd("new", "-s", session, "--gpu", gpu), check=False, timeout=240)
         if res.returncode == 0:
             _log(f"Provisioned '{session}' ({desc}) successfully.", log_path)
             return session
         last_err = ((res.stdout or "") + "\n" + (res.stderr or "")).strip()
         _log(f"Provision attempt ({desc}) failed: {last_err[-300:]}", log_path)
-        _run_cmd(["colab", "stop", "-s", session], check=False, timeout=60)
+        _run_cmd(_colab_cmd("stop", "-s", session), check=False, timeout=60)
 
     raise RuntimeError(f"Failed to provision Colab GPU session '{session}': {last_err}")
 
@@ -160,7 +167,7 @@ def exec_py(
 
     for attempt in range(1, max_retries + 1):
         res = _run_cmd(
-            ["colab", "exec", "-s", session, "--timeout", str(timeout)],
+            _colab_cmd("exec", "-s", session, "--timeout", str(timeout)),
             stdin_text=wrapped,
             check=False,
             capture=True,
@@ -180,7 +187,7 @@ def exec_py(
             )
 
         if allow_kernel_restart and attempt >= 2:
-            _run_cmd(["colab", "restart-kernel", "-s", session], check=False, timeout=60)
+            _run_cmd(_colab_cmd("restart-kernel", "-s", session), check=False, timeout=60)
         time.sleep(min(2.0 * attempt, 10.0))
 
     raise RuntimeError(f"Remote exec exhausted retries:\n{last_out[-1500:]}")
@@ -221,7 +228,7 @@ def _upload_with_retry(
 ) -> None:
     last_err = ""
     for attempt in range(1, retries + 1):
-        res = _run_cmd(["colab", "upload", "-s", session, str(local_file), remote_path], check=False, timeout=timeout)
+        res = _run_cmd(_colab_cmd("upload", "-s", session, str(local_file), remote_path), check=False, timeout=timeout)
         if res.returncode == 0:
             return
         last_err = ((res.stdout or "") + "\n" + (res.stderr or "")).strip()
@@ -239,7 +246,7 @@ def _download_with_retry(
     last_err = ""
     local_path.parent.mkdir(parents=True, exist_ok=True)
     for attempt in range(1, retries + 1):
-        res = _run_cmd(["colab", "download", "-s", session, remote_path, str(local_path)], check=False, timeout=timeout)
+        res = _run_cmd(_colab_cmd("download", "-s", session, remote_path, str(local_path)), check=False, timeout=timeout)
         if res.returncode == 0 and local_path.exists():
             return
         last_err = ((res.stdout or "") + "\n" + (res.stderr or "")).strip()
@@ -248,7 +255,7 @@ def _download_with_retry(
 
 
 def _list_remote_dir(session: str, remote_dir: str, timeout: int = 60) -> set[str]:
-    res = _run_cmd(["colab", "ls", "-s", session, remote_dir], check=False, timeout=timeout)
+    res = _run_cmd(_colab_cmd("ls", "-s", session, remote_dir), check=False, timeout=timeout)
     if res.returncode != 0:
         return set()
     return {line.strip().rstrip("/") for line in (res.stdout or "").splitlines() if line.strip()}
@@ -454,7 +461,12 @@ elif done is None and not alive and os.path.exists(spawn_p):
             time.sleep(poll_interval)
 
 
-def sync_code_and_dataset(session: str, log_path: Path, skip_dataset_check: bool = False) -> None:
+def sync_code_and_dataset(
+    session: str,
+    log_path: Path,
+    skip_dataset_check: bool = False,
+    upload_workers: int = 4,
+) -> None:
     """Setup VM environment, upload code bundle, and upload/unzip dataset.zip via 24MB chunks."""
     exec_py(
         session,
@@ -536,7 +548,7 @@ print('DATASET_READY=' + ('1' if ok else '0'))
 
             t_up = time.perf_counter()
             done_cnt = 0
-            with ThreadPoolExecutor(max_workers=4) as pool:
+            with ThreadPoolExecutor(max_workers=max(1, int(upload_workers))) as pool:
                 futs = {
                     pool.submit(_upload_with_retry, session, c, f"/content/upload_chunks/{c.name}"): c.name
                     for c in pending_files
@@ -648,11 +660,20 @@ def run_colab_overnight(
     num_workers: int = 4,
     infer_batch_size: int = 128,
     force: bool = False,
+    colab_config: str | None = None,
+    log_file: str | None = None,
+    upload_workers: int = 4,
+    skip_ensemble: bool = False,
 ) -> dict:
     """Orchestrate full-res hedged 5-fold CV on Colab with per-fold sync, then stitch & ensemble locally."""
+    global _COLAB_CONFIG
+    _COLAB_CONFIG = colab_config
+    if colab_config:
+        Path(colab_config).parent.mkdir(parents=True, exist_ok=True)
+
     t_start = time.perf_counter()
     FULLRES_OUT_ROOT.mkdir(parents=True, exist_ok=True)
-    log_path = FULLRES_OUT_ROOT / "colab_driver.log"
+    log_path = Path(log_file) if log_file else (FULLRES_OUT_ROOT / "colab_driver.log")
 
     if not force:
         for bkey in backbones:
@@ -662,13 +683,16 @@ def run_colab_overnight(
 
     pending_backbones = [b for b in backbones if force or not _backbone_done_locally(b)]
     if not pending_backbones:
+        if skip_ensemble:
+            _log("All requested backbones already present locally; skipping ensemble.", log_path)
+            return {}
         _log("All requested backbones already present locally; running local ensembling.", log_path)
         return ensemble_local()
 
     cu_now = get_cu_balance()
     _log(
-        f"Colab driver start | pending={pending_backbones} | CU balance={cu_now} | "
-        f"min_cu={min_cu_balance} | max_hours={max_hours:.1f}h",
+        f"Colab driver start | session={session} | pending={pending_backbones} | CU balance={cu_now} | "
+        f"min_cu={min_cu_balance} | max_hours={max_hours:.1f}h | config={_COLAB_CONFIG or 'default'}",
         log_path,
     )
     if cu_now is not None and cu_now < min_cu_balance:
@@ -677,9 +701,15 @@ def run_colab_overnight(
     provision_session(session, preferred_gpu=preferred_gpu, log_path=log_path)
     stop_requested = False
     try:
-        sync_code_and_dataset(session, log_path=log_path)
-        _log("Pre-caching pretrained weights on Colab VM...", log_path)
-        _run_remote_cli(session, ["--cache-models"], job_name="cache_models", max_wall_sec=1200, poll_interval=15)
+        sync_code_and_dataset(session, log_path=log_path, upload_workers=upload_workers)
+        _log(f"Pre-caching pretrained weights on Colab VM ({pending_backbones})...", log_path)
+        _run_remote_cli(
+            session,
+            ["--cache-models", "--backbones", *pending_backbones],
+            job_name="cache_models",
+            max_wall_sec=1200,
+            poll_interval=15,
+        )
 
         for bkey in pending_backbones:
             if stop_requested:
@@ -804,7 +834,7 @@ print(
     finally:
         _log(f"Stopping Colab session '{session}'...", log_path)
         for attempt in range(1, 3):
-            stop_res = _run_cmd(["colab", "stop", "-s", session], check=False, timeout=60)
+            stop_res = _run_cmd(_colab_cmd("stop", "-s", session), check=False, timeout=60)
             if stop_res.returncode == 0 or not _session_exists(session):
                 break
             time.sleep(2.0 * attempt)
@@ -818,6 +848,9 @@ print(
     completed_backbones = [b for b in backbones if _backbone_done_locally(b)]
     if not completed_backbones:
         _log("No completed backbones available locally; skipping ensemble_local().", log_path)
+        return {}
+    if skip_ensemble:
+        _log(f"Worker completed {completed_backbones}; skipping ensemble_local() (--skip-ensemble).", log_path)
         return {}
 
     _log(f"Running local ensembling across {completed_backbones} and exporting verified submissions...", log_path)
@@ -841,6 +874,10 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--max-hours", type=float, default=12.0)
     parser.add_argument("--num-workers", type=int, default=4)
     parser.add_argument("--infer-batch-size", type=int, default=128)
+    parser.add_argument("--colab-config", default=None)
+    parser.add_argument("--log-file", default=None)
+    parser.add_argument("--upload-workers", type=int, default=4)
+    parser.add_argument("--skip-ensemble", action="store_true")
     parser.add_argument("--force", action="store_true")
     return parser.parse_args(argv)
 
@@ -857,6 +894,10 @@ def main() -> None:
         num_workers=args.num_workers,
         infer_batch_size=args.infer_batch_size,
         force=args.force,
+        colab_config=args.colab_config,
+        log_file=args.log_file,
+        upload_workers=args.upload_workers,
+        skip_ensemble=args.skip_ensemble,
     )
 
 
