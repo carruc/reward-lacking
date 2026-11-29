@@ -4,12 +4,19 @@ Concrete, self-contained design specs for the next round of modeling, post-proce
 
 ---
 
-## 1. Model Soups, SWA, & Multi-Recipe Diversity (Bagging in Weight Space)
+## 1. High-Compute Diversity, Resolution Scaling, & Weight-Space Soups
+- **Higher native / upscaled ViT & Swin resolutions**:
+  - Run `252–384 px` inputs for ViTs/Swins (e.g., `DINOv2-L/14 @ 252/336 px`, `EVA-02-L @ 336 px`, `Swin-L-window12 @ 384 px`) instead of losing `23.4%` of pixels downscaling `256 → 224 px`.
+- **Pretraining & hedging diversity across all architectures**:
+  - Add **`ConvNeXtV2-Large`** (self-supervised FCMAE pretraining vs. CLIP/DINOv2/MIM).
+  - Train **5-fold hedged variants** across all `4–5` backbones (`ConvNeXt-Large`, `ConvNeXtV2-Large`, `DINOv2-L/14`, `EVA-02-L`, `Swin-Large`) rather than hedging only `ConvNeXt-Large`.
 - **Weight-space Model Soups / EMA / SWA**:
   - Track an Exponential Moving Average (`EMA`, decay `0.999` or `0.9995`) of weights during Stage 2 fine-tuning, and/or average the top-$k$ checkpoints (e.g., last 3 cosine-tail epochs) per fold (**uniform soup** or greedy validation soup).
   - Delivers flatter minima and free generalization gains at **$0\times$ extra inference cost**.
 - **Multi-recipe diversity**:
   - Pair clean-trained, sky-leveled, contrast-hedged, and higher-resolution runs of the same backbone so ensembling averages across preprocessing/resolution choices as well as architectures.
+- **Nested-CV hyperparameter discipline**:
+  - Because hyperparameter search also overfits small $N = 3{,}004$, enforce **nested 5-fold CV** as the strict anti-overfitting gate for every blend, stacker, and post-processing knob.
 
 ---
 
@@ -37,17 +44,23 @@ Naive hard pseudo-labeling risks confirmation bias (`6 ↔ 7` & under-predicting
 1. **Soft probabilistic targets**: Supervise the student with temperature-controlled soft targets $q_i = \text{softmax}(\bar{z}_i / T)$ ($T \in [1.0, 1.3]$) via KL / soft cross-entropy rather than hard argmax `0/1` targets, preserving inter-class uncertainty.
 2. **Cross-architecture consensus filtering**: Gate on **both** high ensemble confidence **and** top-1 agreement / low inter-model std across diverse architectures (CNN + DINOv2 + EVA-02), rejecting corruption-specific false confidence (e.g., high `sky_spread` frames).
 3. **Class-balanced per-class caps**: Easy classes (`2, 8, 9`) average `0.85–0.87` test confidence while hard classes (`0, 6, 7`) sit at `0.63–0.75`. Cap each class at `1.0–1.5×` its clean training class count (selecting highest-consensus samples per class, with a slightly lower confidence floor for `{0, 6, 7}` guarded by consensus).
-4. **Asymmetric strong augmentation + downweighted loss (`w_pseudo = 0.25–0.35`)**: Generate teacher soft targets using clean 8× dihedral TTA, while feeding the student strongly perturbed views (360° rot, test-matched blur, exposure/gamma shifts, sensor noise, Mixup) at `w_pseudo = 0.30` vs. `1.0` for verified clean labels.
+4. **Asymmetric strong augmentation + downweighted loss (`w_pseudo = 0.25–0.35`)**: Generate teacher soft targets using multi-teacher clean 8× dihedral TTA (fold-by-fold consensus across backbones), while feeding the student strongly perturbed views (360° rot, test-matched blur, exposure/gamma shifts, sensor noise, Mixup) at `w_pseudo = 0.30` vs. `1.0` for verified clean labels; also evaluate multi-teacher KD loops (`Noisy Student` / `KD`) across all 5 folds.
 5. **Fold-aligned low-LR fine-tune + clean-anchored cooldown**: Use strictly fold-`k` teacher predictions for student fold `k` (keeping Clean & Overexposed OOF leak-free), run a cosine schedule at `0.5×` LR on `clean (1.0) + restored_overexposed (0.4) + soft_pseudo_test (0.3)`, and finish with **2–3 epochs of clean+hedged-only cooldown** at low LR so head priors/calibration stay anchored to ground truth.
 
 ---
 
 ## 5. Interpretability, Surroundings Robustness & Dynamic-Range Experiments
-- **Attribution & Attention Diagnostics**:
-  - Compute **Grad-CAM**, **SmoothGrad / Integrated Gradients**, and **DINOv2 CLS-to-patch attention rollout** on clean vs. blurred vs. overexposed images (especially Classes `0, 1, 5, 6, 7`).
-  - Quantify how much gradient/attention mass falls on the outer border ring (unrelated background stars) vs. central core/bar and intermediate spiral arms/halo.
-- **Background-Star Distractor Attenuation (Safe for `Class 1` & `Class 0`)**:
+- **Attribution & Attention Diagnostics (Run First Before Changing Geometry)**:
+  - **Grad-CAM on `ConvNeXt-Large`** (`stages[-1]` spatial feature maps $\mathbf{A} \in \mathbb{R}^{C \times 8 \times 8}$): compute $\text{ReLU}(\sum_c \alpha_c A_c)$ where $\alpha_c = \text{mean}_{h,w}(\partial y_{\text{pred}} / \partial A_c)$, checking whether the CNN fires on central bar/arms vs. corner stars or borders across clean, shifted/blurred, and overexposed slices (especially Classes `0, 1, 5, 6, 7`).
+  - **SmoothGrad / Input Integrated Gradients**: average $\|\nabla_x y_c\|$ over `15–20` noisy copies of $x$ for crisp pixel-level sensitivity maps, directly measuring the fraction of gradient energy in the outer `16 px` border vs. central core vs. halo.
+  - **ViT Attention Rollout (`DINOv2-L/14` / `EVA-02-L`)**: multiply `(0.5·I + 0.5·A_l)` sequentially across the `24` self-attention layers (explicitly separating out DINOv2's `4` register tokens) to verify whether `[CLS]` aggregates galaxy patch tokens vs. offloading signal onto background patches.
+- **Surroundings Suppression & Multi-Scale Pooling (Safe for `Class 1` & `Class 0`)**:
+  - Run Grad-CAM / ViT attention diagnostics first to verify whether background stars actually receive gradient/attention.
   - Avoid hard circular border masking (`Class 1: Gemelli` companions and `Class 0: Disturbed` outer tidal tails often extend outward).
-  - Instead test **soft outer-ring background star suppression** (only beyond e.g. `r > 0.85 * R` or median-sky blending during training augmentation) + **dual global+central-crop feature pooling**, guided by Grad-CAM checks.
-- **Pretraining-Friendly Dynamic-Range Lifting**:
-  - Instead of replacing `[0, 1]` globally with strong `asinh` (which hurt `-3.8 pts` in `stage3d`), test **sky-leveled mild gamma** (`pow(0.85)` after subtracting sky median to `0.05`) or a **residual stretch** (`0.75 * x_skylevel + 0.25 * asinh(x_skylevel)`), boosting faint `0.04–0.14` outer arms without breaking pretrained ImageNet/CLIP feature statistics.
+  - **Soft outer-ring attenuation / star-distractor augmentation**: during training, randomly sample small `8–16 px` sky patches from the outer corners or gently fade only the outermost radial ring ($r > 0.85\,R_{\max}$) toward the per-channel sky median—preserving companions inside $0.85\,R$ while teaching the net not to depend on corner stars.
+  - **Multi-scale dual pooling (Global + Center Crop)**: feed a global `256×256` branch (for companions/tidal tails) concatenated or ensembled with a central `~176×176` crop branch (for bar/bulge/inner spiral tightness `5 vs 6 vs 7`).
+- **Pretraining-Friendly Dynamic-Range Lifting (Faint `0.04–0.14` Arms & Tidal Tails)**:
+  - Instead of replacing `[0, 1]` globally with strong `asinh` (which broke ImageNet priors and dropped `-3.8 pts` in `stage3d`):
+    - **Sky-leveled mild gamma**: subtract per-channel outer-sky median down to a low floor (e.g., `15/255`), then apply gentle `pow(0.85)` (boosts `0.08 → 0.117`, `+46%` faint-arm contrast, while barely touching midtones/cores).
+    - **Residual stretch**: blend `(1 - λ) * x_skylevel + λ * asinh(x_skylevel)` with small `λ ∈ [0.15, 0.30]` as a smooth skip-connection back to natural linear intensities.
+    - **Dual-channel / multi-recipe ensemble**: keep one clean-linear model and pair it with a sky-leveled mild-gamma model so different brightness regimes specialize without hurting ensemble calibration.
