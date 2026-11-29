@@ -11,8 +11,10 @@ import torch
 import torch.nn as nn
 from torchvision.transforms import v2
 
+from data.dataset import _outer_border_mask
 from model.overnight import NUM_CLASSES
 from model.overnight.backbones import build_backbone, get_backbone_spec
+from model.overnight.transforms import ContrastRestorePreprocess
 
 
 def dihedral_8_views(x: torch.Tensor) -> tuple[torch.Tensor, ...]:
@@ -92,6 +94,8 @@ def predict_tensor_tta8(
 
         probs_out[start:end] = (probs_sum / 8.0).cpu().numpy()
         logits_out[start:end] = (logits_sum / 8.0).cpu().numpy()
+        if n_samples >= 2000 and (end % 4096 < batch_size or end == n_samples):
+            print(f"    tta8 progress: {end}/{n_samples}", flush=True)
 
     return probs_out, logits_out
 
@@ -164,3 +168,163 @@ def infer_model_test_tta8(
     save_npy_atomic(mean_probs, agg_probs_path)
     save_npy_atomic(mean_logits, agg_logits_path)
     return mean_probs, mean_logits
+
+
+def find_bright_indices(
+    images_uint8: torch.Tensor,
+    sky_thresh: float = 42.0 / 255.0,
+    margin: int = 16,
+    batch_size: int = 512,
+) -> np.ndarray:
+    """Return indices of images whose outer-border RGB sky median mean exceeds ``sky_thresh``."""
+    n, _c, h, w = images_uint8.shape
+    mask = _outer_border_mask(h, w, margin)
+    thresh_u8 = float(sky_thresh) * 255.0
+    bright: list[np.ndarray] = []
+    for start in range(0, n, batch_size):
+        end = min(start + batch_size, n)
+        xb = images_uint8[start:end][:, :, mask].float()
+        sky_mean = xb.median(dim=2).values.mean(dim=1)
+        hits = np.where(sky_mean.numpy() > thresh_u8)[0] + start
+        if len(hits) > 0:
+            bright.append(hits)
+    return np.concatenate(bright).astype(np.int64) if bright else np.empty(0, dtype=np.int64)
+
+
+def infer_model_test_tta8_dual(
+    experiment_dir: Path,
+    ckpt_dir: Path,
+    experiment_name: str,
+    backbone_key: str,
+    test_images: torch.Tensor,
+    batch_size: int = 128,
+    folds: tuple[int, ...] = (0, 1, 2, 3, 4),
+    sky_thresh: float = 42.0 / 255.0,
+    force: bool = False,
+) -> dict[str, np.ndarray]:
+    """Run 8x TTA test inference for both raw inputs and conditional sky-restored bright frames."""
+    raw_p_path = experiment_dir / "test_probs.npy"
+    raw_l_path = experiment_dir / "test_logits.npy"
+    cr_p_path = experiment_dir / "test_probs_condrestore.npy"
+    cr_l_path = experiment_dir / "test_logits_condrestore.npy"
+    if (
+        raw_p_path.exists()
+        and raw_l_path.exists()
+        and cr_p_path.exists()
+        and cr_l_path.exists()
+        and not force
+    ):
+        return {
+            "raw_probs": np.load(raw_p_path),
+            "raw_logits": np.load(raw_l_path),
+            "condrestore_probs": np.load(cr_p_path),
+            "condrestore_logits": np.load(cr_l_path),
+        }
+
+    spec = get_backbone_spec(backbone_key)
+    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    bright_idx = find_bright_indices(test_images, sky_thresh=sky_thresh)
+    restore_op = ContrastRestorePreprocess(mode="gamma", sky_thresh=sky_thresh)
+    n_test = len(test_images)
+    print(f"  [TTA8 dual] {experiment_name}: {len(bright_idx)}/{n_test} test frames > sky_thresh", flush=True)
+
+    raw_probs_sum = np.zeros((n_test, NUM_CLASSES), dtype=np.float64)
+    raw_logits_sum = np.zeros((n_test, NUM_CLASSES), dtype=np.float64)
+    cr_probs_sum = np.zeros((n_test, NUM_CLASSES), dtype=np.float64)
+    cr_logits_sum = np.zeros((n_test, NUM_CLASSES), dtype=np.float64)
+
+    for fold in folds:
+        fp_path = experiment_dir / f"fold{fold}_test_probs.npy"
+        fl_path = experiment_dir / f"fold{fold}_test_logits.npy"
+        cr_fp_path = experiment_dir / f"fold{fold}_test_probs_condrestore.npy"
+        cr_fl_path = experiment_dir / f"fold{fold}_test_logits_condrestore.npy"
+
+        if (
+            fp_path.exists()
+            and fl_path.exists()
+            and cr_fp_path.exists()
+            and cr_fl_path.exists()
+            and not force
+        ):
+            fp = np.load(fp_path)
+            fl = np.load(fl_path)
+            cr_fp = np.load(cr_fp_path)
+            cr_fl = np.load(cr_fl_path)
+            print(f"  [TTA8 dual] {experiment_name} fold {fold}: loaded cached", flush=True)
+        else:
+            ckpt_path = ckpt_dir / f"{experiment_name}__fold{fold}.pt"
+            if not ckpt_path.exists():
+                raise FileNotFoundError(f"Missing checkpoint for TTA8 dual inference: {ckpt_path}")
+            model, mean, std = build_backbone(backbone_key, pretrained=False, grad_checkpointing=False)
+            state = torch.load(ckpt_path, map_location="cpu", weights_only=True)
+            model.load_state_dict(state)
+            model = model.to(device)
+            if spec.channels_last:
+                model = model.to(memory_format=torch.channels_last)
+
+            if fp_path.exists() and fl_path.exists() and not force:
+                fp = np.load(fp_path)
+                fl = np.load(fl_path)
+            else:
+                fp, fl = predict_tensor_tta8(
+                    model=model,
+                    images_uint8=test_images,
+                    indices=None,
+                    img_size=spec.img_size,
+                    mean=mean,
+                    std=std,
+                    batch_size=batch_size,
+                    channels_last=spec.channels_last,
+                    restore_fn=None,
+                    device=device,
+                )
+                save_npy_atomic(fp, fp_path)
+                save_npy_atomic(fl, fl_path)
+
+            cr_fp = fp.copy()
+            cr_fl = fl.copy()
+            if len(bright_idx) > 0:
+                bp, bl = predict_tensor_tta8(
+                    model=model,
+                    images_uint8=test_images,
+                    indices=bright_idx,
+                    img_size=spec.img_size,
+                    mean=mean,
+                    std=std,
+                    batch_size=batch_size,
+                    channels_last=spec.channels_last,
+                    restore_fn=restore_op,
+                    device=device,
+                )
+                cr_fp[bright_idx] = bp
+                cr_fl[bright_idx] = bl
+            save_npy_atomic(cr_fp, cr_fp_path)
+            save_npy_atomic(cr_fl, cr_fl_path)
+            print(f"  [TTA8 dual] {experiment_name} fold {fold}: inferred {n_test} raw + {len(bright_idx)} restored", flush=True)
+
+            del model
+            gc.collect()
+            if torch.cuda.is_available():
+                torch.cuda.empty_cache()
+
+        raw_probs_sum += fp.astype(np.float64)
+        raw_logits_sum += fl.astype(np.float64)
+        cr_probs_sum += cr_fp.astype(np.float64)
+        cr_logits_sum += cr_fl.astype(np.float64)
+
+    n_f = float(len(folds))
+    raw_probs = (raw_probs_sum / n_f).astype(np.float32)
+    raw_logits = (raw_logits_sum / n_f).astype(np.float32)
+    cr_probs = (cr_probs_sum / n_f).astype(np.float32)
+    cr_logits = (cr_logits_sum / n_f).astype(np.float32)
+
+    save_npy_atomic(raw_probs, raw_p_path)
+    save_npy_atomic(raw_logits, raw_l_path)
+    save_npy_atomic(cr_probs, cr_p_path)
+    save_npy_atomic(cr_logits, cr_l_path)
+    return {
+        "raw_probs": raw_probs,
+        "raw_logits": raw_logits,
+        "condrestore_probs": cr_probs,
+        "condrestore_logits": cr_logits,
+    }

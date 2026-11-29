@@ -82,21 +82,28 @@ class PhotometricHedgeTransform:
     def __init__(
         self,
         p_exposure: float = 0.20,
+        gain_range: tuple[float, float] = (0.80, 1.45),
+        gamma_range: tuple[float, float] = (0.75, 1.30),
         p_noise: float = 0.20,
         p_blur: float = 0.15,
+        blur_sigma: tuple[float, float] = (0.3, 1.4),
         p_color: float = 0.15,
+        color_params: tuple[float, float, float, float] = (0.15, 0.15, 0.20, 0.12),
     ) -> None:
         self.p_exposure = float(p_exposure)
+        self.gain_range = (float(gain_range[0]), float(gain_range[1]))
+        self.gamma_range = (float(gamma_range[0]), float(gamma_range[1]))
         self.p_noise = float(p_noise)
         self.p_blur = float(p_blur)
         self.p_color = float(p_color)
-        self.blur_op = v2.GaussianBlur(kernel_size=5, sigma=(0.3, 1.4))
-        self.color_op = v2.ColorJitter(brightness=0.15, contrast=0.15, saturation=0.20, hue=0.12)
+        self.blur_op = v2.GaussianBlur(kernel_size=5, sigma=blur_sigma)
+        b, c, s, h = color_params
+        self.color_op = v2.ColorJitter(brightness=b, contrast=c, saturation=s, hue=h)
 
     def __call__(self, x: torch.Tensor) -> torch.Tensor:
         if torch.rand((), device=x.device).item() < self.p_exposure:
-            gain = float(torch.empty((), device=x.device).uniform_(0.80, 1.45).item())
-            gamma = float(torch.empty((), device=x.device).uniform_(0.75, 1.30).item())
+            gain = float(torch.empty((), device=x.device).uniform_(*self.gain_range).item())
+            gamma = float(torch.empty((), device=x.device).uniform_(*self.gamma_range).item())
             x = (x * gain).clamp(0.0, 1.0).clamp(1e-6, 1.0).pow(gamma).clamp(0.0, 1.0)
 
         if torch.rand((), device=x.device).item() < self.p_noise:
@@ -113,6 +120,23 @@ class PhotometricHedgeTransform:
             x = self.color_op(x).clamp(0.0, 1.0)
 
         return x
+
+
+def _build_photometric_hedge(photo_profile: str = "mild") -> PhotometricHedgeTransform:
+    if photo_profile == "mild":
+        return PhotometricHedgeTransform()
+    if photo_profile == "test_calibrated":
+        return PhotometricHedgeTransform(
+            p_exposure=0.25,
+            gain_range=(0.65, 1.45),
+            gamma_range=(0.72, 1.32),
+            p_noise=0.20,
+            p_blur=0.25,
+            blur_sigma=(0.3, 1.8),
+            p_color=0.25,
+            color_params=(0.18, 0.18, 0.22, 0.20),
+        )
+    raise ValueError(f"Unknown photo_profile '{photo_profile}'. Expected 'mild' or 'test_calibrated'.")
 
 
 def _geom_augment_ops() -> list[Callable]:
@@ -136,13 +160,14 @@ def build_train_transform(
     mean: tuple[float, float, float] = IMAGENET_MEAN,
     std: tuple[float, float, float] = IMAGENET_STD,
     restore_mode: str | None = None,
+    photo_profile: str = "mild",
 ) -> v2.Compose:
     """Build geometric + photometric-hedged training transform."""
     ops: list[Callable] = [v2.ToDtype(torch.float32, scale=True)]
     if restore_mode is not None:
         ops.append(ContrastRestorePreprocess(mode=restore_mode))
     ops.extend(_geom_augment_ops())
-    ops.append(PhotometricHedgeTransform())
+    ops.append(_build_photometric_hedge(photo_profile))
     if img_size != 256:
         ops.extend(
             [

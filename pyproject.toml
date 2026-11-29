@@ -33,6 +33,7 @@ train-dinov2 = "model.dinov2:main"
 build-clusters = "data.gallery.build_clusters:main"
 eval-overlap = "eval.embedding_overlap:main"
 run-overnight = "model.overnight.run_pipeline:main"
+run-fullres-colab = "model.overnight.colab_driver:main"
 
 [[tool.uv.index]]
 name = "pytorch-cu128"

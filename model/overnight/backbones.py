@@ -129,6 +129,111 @@ BACKBONES: dict[str, BackboneSpec] = {
         head_prefixes=("head.",),
         num_layers=25,
     ),
+    "convnext_large_320": BackboneSpec(
+        key="convnext_large_320",
+        timm_name="convnext_large_mlp.clip_laion2b_soup_ft_in12k_in1k_320",
+        img_size=320,
+        pass_img_size=False,
+        batch_size=16,
+        grad_accum=2,
+        channels_last=True,
+        drop_path_rate=0.2,
+        drop_rate=0.2,
+        stage1_epochs=3,
+        stage1_lr=1e-3,
+        stage2_epochs=16,
+        stage2_warmup=2,
+        patience=5,
+        base_lr=1.5e-4,
+        llrd=0.80,
+        weight_decay=5e-2,
+        head_prefixes=("head.fc.", "head.pre_logits."),
+        num_layers=13,
+    ),
+    "dinov2_vitl14_336": BackboneSpec(
+        key="dinov2_vitl14_336",
+        timm_name="vit_large_patch14_reg4_dinov2.lvd142m",
+        img_size=336,
+        pass_img_size=True,
+        batch_size=16,
+        grad_accum=2,
+        channels_last=False,
+        drop_path_rate=0.2,
+        drop_rate=0.2,
+        stage1_epochs=3,
+        stage1_lr=1e-3,
+        stage2_epochs=16,
+        stage2_warmup=2,
+        patience=5,
+        base_lr=1.0e-4,
+        llrd=0.85,
+        weight_decay=5e-2,
+        head_prefixes=("head.",),
+        num_layers=25,
+    ),
+    "eva02_large_336": BackboneSpec(
+        key="eva02_large_336",
+        timm_name="eva02_large_patch14_448.mim_m38m_ft_in22k_in1k",
+        img_size=336,
+        pass_img_size=True,
+        batch_size=16,
+        grad_accum=2,
+        channels_last=False,
+        drop_path_rate=0.2,
+        drop_rate=0.2,
+        stage1_epochs=3,
+        stage1_lr=1e-3,
+        stage2_epochs=16,
+        stage2_warmup=2,
+        patience=5,
+        base_lr=1.0e-4,
+        llrd=0.85,
+        weight_decay=5e-2,
+        head_prefixes=("head.",),
+        num_layers=25,
+    ),
+    "swin_large_384": BackboneSpec(
+        key="swin_large_384",
+        timm_name="swin_large_patch4_window12_384.ms_in22k_ft_in1k",
+        img_size=384,
+        pass_img_size=True,
+        batch_size=16,
+        grad_accum=2,
+        channels_last=False,
+        drop_path_rate=0.2,
+        drop_rate=0.2,
+        stage1_epochs=3,
+        stage1_lr=1e-3,
+        stage2_epochs=16,
+        stage2_warmup=2,
+        patience=5,
+        base_lr=1.5e-4,
+        llrd=0.80,
+        weight_decay=5e-2,
+        head_prefixes=("head.fc.",),
+        num_layers=13,
+    ),
+    "convnextv2_large_320": BackboneSpec(
+        key="convnextv2_large_320",
+        timm_name="convnextv2_large.fcmae_ft_in22k_in1k_384",
+        img_size=320,
+        pass_img_size=False,
+        batch_size=16,
+        grad_accum=2,
+        channels_last=True,
+        drop_path_rate=0.2,
+        drop_rate=0.2,
+        stage1_epochs=3,
+        stage1_lr=1e-3,
+        stage2_epochs=16,
+        stage2_warmup=2,
+        patience=5,
+        base_lr=1.5e-4,
+        llrd=0.80,
+        weight_decay=5e-2,
+        head_prefixes=("head.fc.",),
+        num_layers=13,
+    ),
 }
 
 BASELINE_BACKBONE_ORDER: tuple[str, ...] = (
@@ -136,6 +241,14 @@ BASELINE_BACKBONE_ORDER: tuple[str, ...] = (
     "swin_large",
     "dinov2_vitl14",
     "eva02_large",
+)
+
+FULLRES_BACKBONE_ORDER: tuple[str, ...] = (
+    "convnext_large_320",
+    "dinov2_vitl14_336",
+    "eva02_large_336",
+    "swin_large_384",
+    "convnextv2_large_320",
 )
 
 _NO_DECAY_SUBSTRINGS = (
@@ -165,6 +278,21 @@ def get_backbone_spec(key: str) -> BackboneSpec:
     if key not in BACKBONES:
         raise ValueError(f"Unknown backbone '{key}'. Expected one of {tuple(BACKBONES)}.")
     return BACKBONES[key]
+
+
+def auto_vram_schedule(spec: BackboneSpec, device: torch.device) -> tuple[int, int, bool]:
+    """Select ``(batch_size, grad_accum, grad_checkpointing)`` keeping effective bs=32."""
+    if device.type != "cuda":
+        return spec.batch_size, spec.grad_accum, False
+    idx = 0 if device.index is None else int(device.index)
+    vram_gb = torch.cuda.get_device_properties(idx).total_memory / (1024**3)
+    if vram_gb >= 60.0:
+        return 32, 1, False
+    if vram_gb >= 36.0:
+        return 16, 2, False
+    if vram_gb >= 20.0:
+        return 16, 2, True
+    return 8, 4, True
 
 
 def build_backbone(
@@ -241,11 +369,11 @@ def unfreeze_all(model: nn.Module) -> None:
 
 
 def get_layer_id(param_name: str, key: str) -> tuple[int, int]:
-    """Map parameter name to ``(layer_id, num_layers)`` for LLRD across all 4 backbones."""
+    """Map parameter name to ``(layer_id, num_layers)`` for LLRD across all supported backbones."""
     spec = get_backbone_spec(key)
     num_layers = spec.num_layers
 
-    if key in ("dinov2_vitl14", "eva02_large"):
+    if key in ("dinov2_vitl14", "eva02_large", "dinov2_vitl14_336", "eva02_large_336"):
         if param_name in ("cls_token", "reg_token", "pos_embed") or param_name.startswith(("patch_embed.", "rope.")):
             return 0, num_layers
         if param_name.startswith("blocks."):
@@ -255,7 +383,7 @@ def get_layer_id(param_name: str, key: str) -> tuple[int, int]:
             return num_layers, num_layers
         raise ValueError(f"Unmapped ViT/EVA parameter name '{param_name}' for '{key}'.")
 
-    if key == "convnext_large":
+    if key in ("convnext_large", "convnext_large_320", "convnextv2_large_320"):
         if param_name.startswith("stem."):
             return 0, num_layers
         if param_name.startswith("stages.0."):
@@ -273,7 +401,7 @@ def get_layer_id(param_name: str, key: str) -> tuple[int, int]:
             return num_layers, num_layers
         raise ValueError(f"Unmapped ConvNeXt parameter name '{param_name}' for '{key}'.")
 
-    if key == "swin_large":
+    if key in ("swin_large", "swin_large_384"):
         if param_name.startswith("patch_embed."):
             return 0, num_layers
         if param_name.startswith("layers.0."):

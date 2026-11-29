@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import gc
 import math
+import os
 import random
 import time
 from dataclasses import asdict, dataclass
@@ -20,6 +21,7 @@ from data.dataset import preload_images
 from eval.metrics import compute_classification_metrics
 from model.overnight import CKPT_ROOT, NUM_CLASSES, OUT_ROOT, write_csv_atomic, write_json_atomic
 from model.overnight.backbones import (
+    auto_vram_schedule,
     build_backbone,
     build_llrd_param_groups,
     freeze_backbone_for_stage1,
@@ -59,12 +61,14 @@ class OvernightTrainConfig:
     include_overexposed: bool = False
     restore_mode: str = "gamma"
     overexposed_weight: float = 0.4
+    photo_profile: str = "mild"
     stage1_epochs: int | None = None
     stage2_epochs: int | None = None
     stage2_warmup: int | None = None
     patience: int | None = None
     batch_size: int | None = None
     grad_accum: int | None = None
+    grad_checkpointing: bool | None = None
     kd_temperature: float = 3.0
     kd_alpha: float = 0.5
     seed: int = 42
@@ -279,19 +283,102 @@ def train_overnight_fold(
     s2_epochs = int(spec.stage2_epochs if cfg.stage2_epochs is None else cfg.stage2_epochs)
     s2_warmup = int(spec.stage2_warmup if cfg.stage2_warmup is None else cfg.stage2_warmup)
     patience = int(spec.patience if cfg.patience is None else cfg.patience)
-    batch_size = int(spec.batch_size if cfg.batch_size is None else cfg.batch_size)
-    grad_accum = int(spec.grad_accum if cfg.grad_accum is None else cfg.grad_accum)
 
+    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    auto_bs, auto_accum, auto_gc = auto_vram_schedule(spec, device)
+    batch_size = int(auto_bs if cfg.batch_size is None else cfg.batch_size)
+    grad_accum = int(auto_accum if cfg.grad_accum is None else cfg.grad_accum)
+    grad_ckpt = bool(auto_gc if cfg.grad_checkpointing is None else cfg.grad_checkpointing)
+    eff_workers = min(int(cfg.num_workers), max(0, (os.cpu_count() or 4)))
+
+    try:
+        return _train_overnight_fold_once(
+            cfg=cfg,
+            spec=spec,
+            s1_epochs=s1_epochs,
+            s2_epochs=s2_epochs,
+            s2_warmup=s2_warmup,
+            patience=patience,
+            batch_size=batch_size,
+            grad_accum=grad_accum,
+            grad_ckpt=grad_ckpt,
+            eff_workers=eff_workers,
+            device=device,
+            clean_df=clean_df,
+            ov_df=ov_df,
+            clean_images=clean_images,
+            ov_images=ov_images,
+            teacher_logits_clean=teacher_logits_clean,
+            extra_images=extra_images,
+            extra_labels=extra_labels,
+            extra_weights=extra_weights,
+        )
+    except torch.cuda.OutOfMemoryError:
+        if grad_ckpt and batch_size <= 8:
+            raise
+        gc.collect()
+        if torch.cuda.is_available():
+            torch.cuda.empty_cache()
+        new_bs = max(8, batch_size // 2)
+        new_accum = max(1, 32 // new_bs)
+        print(
+            f"[{cfg.experiment_name} | fold {cfg.fold}] CUDA OOM at bs={batch_size} grad_ckpt={grad_ckpt}; "
+            f"retrying with bs={new_bs} grad_accum={new_accum} grad_ckpt=True",
+            flush=True,
+        )
+        return _train_overnight_fold_once(
+            cfg=cfg,
+            spec=spec,
+            s1_epochs=s1_epochs,
+            s2_epochs=s2_epochs,
+            s2_warmup=s2_warmup,
+            patience=patience,
+            batch_size=new_bs,
+            grad_accum=new_accum,
+            grad_ckpt=True,
+            eff_workers=eff_workers,
+            device=device,
+            clean_df=clean_df,
+            ov_df=ov_df,
+            clean_images=clean_images,
+            ov_images=ov_images,
+            teacher_logits_clean=teacher_logits_clean,
+            extra_images=extra_images,
+            extra_labels=extra_labels,
+            extra_weights=extra_weights,
+        )
+
+
+def _train_overnight_fold_once(
+    cfg: OvernightTrainConfig,
+    spec,
+    s1_epochs: int,
+    s2_epochs: int,
+    s2_warmup: int,
+    patience: int,
+    batch_size: int,
+    grad_accum: int,
+    grad_ckpt: bool,
+    eff_workers: int,
+    device: torch.device,
+    clean_df: pd.DataFrame,
+    ov_df: pd.DataFrame,
+    clean_images: torch.Tensor,
+    ov_images: torch.Tensor,
+    teacher_logits_clean: np.ndarray | None,
+    extra_images: torch.Tensor | None,
+    extra_labels: np.ndarray | None,
+    extra_weights: np.ndarray | None,
+) -> dict:
     _set_seed(cfg.seed + cfg.fold)
     rng = np.random.default_rng(cfg.seed + cfg.fold)
 
-    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     use_amp = device.type == "cuda"
     use_fused = device.type == "cuda"
     if use_amp:
         torch.cuda.reset_peak_memory_stats(device)
 
-    model, mean, std = build_backbone(cfg.backbone_key, pretrained=True, grad_checkpointing=True)
+    model, mean, std = build_backbone(cfg.backbone_key, pretrained=True, grad_checkpointing=grad_ckpt)
     model = model.to(device)
 
     # Assemble training pool (clean fold != k, plus optional overexposed and pseudo-labeled extras)
@@ -338,9 +425,15 @@ def train_overnight_fold(
     pool_is_ov = np.concatenate(train_is_ov_parts)
     train_indices = np.concatenate(train_indices_parts)
 
-    clean_train_tfm = build_train_transform(spec.img_size, mean=mean, std=std, restore_mode=None)
+    clean_train_tfm = build_train_transform(
+        spec.img_size, mean=mean, std=std, restore_mode=None, photo_profile=cfg.photo_profile
+    )
     ov_train_tfm = build_train_transform(
-        spec.img_size, mean=mean, std=std, restore_mode=cfg.restore_mode if cfg.include_overexposed else None
+        spec.img_size,
+        mean=mean,
+        std=std,
+        restore_mode=cfg.restore_mode if cfg.include_overexposed else None,
+        photo_profile=cfg.photo_profile,
     )
     eval_tfm = build_eval_transform(spec.img_size, mean=mean, std=std, restore_mode=None)
 
@@ -373,22 +466,22 @@ def train_overnight_fold(
         batch_size=batch_size,
         shuffle=True,
         drop_last=False,
-        num_workers=cfg.num_workers,
+        num_workers=eff_workers,
         pin_memory=True,
-        persistent_workers=(cfg.num_workers > 0),
+        persistent_workers=(eff_workers > 0),
     )
     clean_val_loader = DataLoader(
         clean_val_ds,
         batch_size=64,
         shuffle=False,
-        num_workers=cfg.num_workers,
+        num_workers=eff_workers,
         pin_memory=True,
     )
     ov_val_loader = DataLoader(
         ov_val_ds,
         batch_size=64,
         shuffle=False,
-        num_workers=cfg.num_workers,
+        num_workers=eff_workers,
         pin_memory=True,
     )
 
