@@ -511,7 +511,8 @@ def _train_overnight_fold_once(
         f"[{cfg.experiment_name} | fold {cfg.fold}] start | backbone={cfg.backbone_key} "
         f"loss={cfg.loss_type} ov_train={cfg.include_overexposed} "
         f"train={len(train_ds)} val_clean={len(clean_val_ds)} val_ov={len(ov_val_ds)} "
-        f"bs={batch_size}x{grad_accum} epochs={s1_epochs}+{s2_epochs}",
+        f"bs={batch_size}x{grad_accum} epochs={s1_epochs}+{s2_epochs} "
+        f"amp={str(amp_dtype).replace('torch.', '')} gc={int(grad_ckpt)}",
         flush=True,
     )
 

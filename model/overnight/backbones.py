@@ -281,10 +281,12 @@ def get_backbone_spec(key: str) -> BackboneSpec:
 
 
 def select_amp_dtype(device: torch.device) -> torch.dtype:
-    """Select bf16 when natively supported on CUDA, fp16 on Turing (T4), or fp32 on CPU."""
+    """Select native hardware bf16 on SM >= 8.0 (Ampere/Ada+), fp16 on Turing (T4), or fp32 on CPU."""
     if device.type != "cuda":
         return torch.float32
-    if torch.cuda.is_bf16_supported():
+    idx = 0 if device.index is None else int(device.index)
+    major, _minor = torch.cuda.get_device_capability(idx)
+    if major >= 8 and torch.cuda.is_bf16_supported(including_emulation=False):
         return torch.bfloat16
     return torch.float16
 
