@@ -137,8 +137,8 @@ BACKBONE_KEY = {backbone_key!r}
 COMPETITION = {competition!r}
 INFER_BATCH_SIZE = {int(infer_batch_size)}
 NUM_WORKERS = {int(num_workers)}
-WORK_DIR = Path("/kaggle/working/work")
-HF_CACHE_DIR = Path("/kaggle/working/hf_cache")
+WORK_DIR = Path("/tmp/kg_work")
+HF_CACHE_DIR = Path("/tmp/kg_hf_cache")
 BUNDLE_B64 = """{bundle_b64}"""
 
 
@@ -248,8 +248,23 @@ def _ensure_deps() -> None:
 
     import torch
     import timm
-    print("[env]", subprocess.check_output(["nvidia-smi", "--query-gpu=name,memory.total", "--format=csv,noheader"], text=True).strip(), flush=True)
-    print(f"[env] torch={{torch.__version__}} gpus={{torch.cuda.device_count()}} timm={{timm.__version__}}", flush=True)
+    if shutil.which("nvidia-smi"):
+        try:
+            print("[env]", subprocess.check_output(["nvidia-smi", "--query-gpu=name,memory.total", "--format=csv,noheader"], text=True).strip(), flush=True)
+        except Exception as exc:
+            print(f"[env] nvidia-smi skipped: {{exc}}", flush=True)
+    n_gpus = torch.cuda.device_count()
+    gpu_names = [torch.cuda.get_device_name(i) for i in range(n_gpus)]
+    print(
+        f"[env] torch={{torch.__version__}} cuda_avail={{torch.cuda.is_available()}} "
+        f"gpus={{n_gpus}} devices={{gpu_names}} timm={{timm.__version__}}",
+        flush=True,
+    )
+    if n_gpus == 0:
+        raise RuntimeError(
+            "NO_KAGGLE_GPU: Kaggle allocated 0 CUDA devices despite enable_gpu=True "
+            "(likely requires Kaggle account phone verification or GPU quota)."
+        )
 
 
 def _base_env(gpu_id: str | None = None) -> dict[str, str]:
@@ -762,7 +777,7 @@ def run_kaggle_backbones(
             elif state in ("ERROR", "CANCEL_ACKNOWLEDGED"):
                 dl_dir = stage_root / f"err_{bkey}"
                 dl_dir.mkdir(parents=True, exist_ok=True)
-                _run_kaggle(["kernels", "output", slug, "-p", str(dl_dir), "--force"], timeout=120)
+                _run_kaggle(["kernels", "output", slug, "-p", str(dl_dir), "--file-pattern", r"\.log$", "--force"], timeout=120)
                 log_tail = ""
                 for lf in sorted(dl_dir.rglob("*.log")):
                     log_tail += f"\n--- {lf.name} ---\n" + lf.read_text(encoding="utf-8", errors="replace")[-3000:]
