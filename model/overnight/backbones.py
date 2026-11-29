@@ -280,6 +280,15 @@ def get_backbone_spec(key: str) -> BackboneSpec:
     return BACKBONES[key]
 
 
+def select_amp_dtype(device: torch.device) -> torch.dtype:
+    """Select bf16 when natively supported on CUDA, fp16 on Turing (T4), or fp32 on CPU."""
+    if device.type != "cuda":
+        return torch.float32
+    if torch.cuda.is_bf16_supported():
+        return torch.bfloat16
+    return torch.float16
+
+
 def auto_vram_schedule(spec: BackboneSpec, device: torch.device) -> tuple[int, int, bool]:
     """Select ``(batch_size, grad_accum, grad_checkpointing)`` keeping effective bs=32."""
     if device.type != "cuda":

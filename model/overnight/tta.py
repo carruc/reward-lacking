@@ -13,7 +13,7 @@ from torchvision.transforms import v2
 
 from data.dataset import _outer_border_mask
 from model.overnight import NUM_CLASSES
-from model.overnight.backbones import build_backbone, get_backbone_spec
+from model.overnight.backbones import build_backbone, get_backbone_spec, select_amp_dtype
 from model.overnight.transforms import ContrastRestorePreprocess
 
 
@@ -55,6 +55,7 @@ def _predict_tensor_tta8_once(
 ) -> tuple[np.ndarray, np.ndarray]:
     """Single-attempt GPU-batched 8x dihedral TTA inference."""
     use_amp = device.type == "cuda"
+    amp_dtype = select_amp_dtype(device)
     model.eval()
 
     idx_arr = np.arange(len(images_uint8), dtype=np.int64) if indices is None else np.asarray(indices, dtype=np.int64)
@@ -85,7 +86,7 @@ def _predict_tensor_tta8_once(
         for view in dihedral_8_views(xb):
             if channels_last:
                 view = view.contiguous(memory_format=torch.channels_last)
-            with torch.amp.autocast(device_type=device.type, dtype=torch.bfloat16, enabled=use_amp):
+            with torch.amp.autocast(device_type=device.type, dtype=amp_dtype, enabled=use_amp):
                 logits = model(view).float()
             logits_sum += logits
             probs_sum += torch.softmax(logits, dim=1)

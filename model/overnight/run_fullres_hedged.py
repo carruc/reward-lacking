@@ -225,6 +225,102 @@ def stitch_backbone_local(
     return oof
 
 
+def fold_done_locally(backbone_key: str, fold: int, out_root: Path = FULLRES_OUT_ROOT) -> bool:
+    """Return True when all 9 per-fold OOF and dual 8x TTA test files exist locally."""
+    edir = out_root / f"{backbone_key}__ce__hedged_gamma"
+    fdir = edir / f"fold{fold}"
+    req = (
+        fdir / "metrics.json",
+        fdir / "val_clean_probs_tta8.npy",
+        fdir / "val_clean_logits_tta8.npy",
+        fdir / "val_overexposed_probs_tta8.npy",
+        fdir / "val_overexposed_restored_probs_tta8.npy",
+        edir / f"fold{fold}_test_probs.npy",
+        edir / f"fold{fold}_test_logits.npy",
+        edir / f"fold{fold}_test_probs_condrestore.npy",
+        edir / f"fold{fold}_test_logits_condrestore.npy",
+    )
+    return all(p.exists() for p in req)
+
+
+def run_local_backbone(
+    backbone_key: str,
+    folds: tuple[int, ...] = (0, 1, 2, 3, 4),
+    out_root: Path = FULLRES_OUT_ROOT,
+    ckpt_root: Path = FULLRES_CKPT_ROOT,
+    num_workers: int = 2,
+    infer_batch_size: int = 32,
+    force: bool = False,
+    delete_ckpt: bool = True,
+    stitch_if_complete: bool = True,
+) -> dict | None:
+    """Train and run dual 8x TTA test inference locally/on-VM for selected folds of a backbone."""
+    exp_name = f"{backbone_key}__ce__hedged_gamma"
+    exp_dir = out_root / exp_name
+    ckpt_dir = ckpt_root / exp_name
+
+    pending_folds = [f for f in folds if force or not fold_done_locally(backbone_key, f, out_root=out_root)]
+    if pending_folds:
+        clean_df, ov_df = ensure_splits()
+        clean_images = preload_images(clean_df["id"].tolist(), DEFAULT_TRAIN_DIR)
+        ov_images = preload_images(ov_df["id"].tolist(), DEFAULT_TRAIN_DIR)
+        test_images: torch.Tensor | None = None
+
+        for fold in folds:
+            if not force and fold_done_locally(backbone_key, fold, out_root=out_root):
+                print(f"[local] {backbone_key} fold {fold}: already complete, skipping.", flush=True)
+                continue
+
+            cfg = OvernightTrainConfig(
+                experiment_name=exp_name,
+                backbone_key=backbone_key,
+                fold=fold,
+                loss_type="ce",
+                include_overexposed=True,
+                restore_mode="gamma",
+                overexposed_weight=0.4,
+                photo_profile="test_calibrated",
+                num_workers=num_workers,
+                out_root=out_root,
+                ckpt_root=ckpt_root,
+            )
+            res = train_overnight_fold(
+                cfg=cfg,
+                clean_df=clean_df,
+                ov_df=ov_df,
+                clean_images=clean_images,
+                ov_images=ov_images,
+                force=force,
+            )
+            if fold == 0 and float(res["clean_val_wf1_tta8"]) < 0.78:
+                raise RuntimeError(
+                    f"Fold 0 Clean Val WF1 collapsed to {res['clean_val_wf1_tta8']:.4f} (< 0.78) on {backbone_key}."
+                )
+
+            if test_images is None:
+                sample_df = pd.read_csv(DEFAULT_TEST_CSV)
+                test_images = preload_images(sample_df["id"].astype(str).tolist(), DEFAULT_TEST_DIR)
+
+            infer_fold_test_tta8_dual(
+                experiment_dir=exp_dir,
+                ckpt_dir=ckpt_dir,
+                experiment_name=exp_name,
+                backbone_key=backbone_key,
+                test_images=test_images,
+                fold=fold,
+                batch_size=infer_batch_size,
+                force=force,
+            )
+            if delete_ckpt:
+                (ckpt_dir / f"{exp_name}__fold{fold}.pt").unlink(missing_ok=True)
+    else:
+        print(f"[local] {backbone_key}: requested folds {folds} already complete.", flush=True)
+
+    if stitch_if_complete and all(fold_done_locally(backbone_key, f, out_root=out_root) for f in range(5)):
+        return stitch_backbone_local(backbone_key, out_root=out_root)
+    return None
+
+
 def _load_fullres_models(out_root: Path) -> list[dict]:
     req = (
         "oof_metrics.json",
@@ -491,11 +587,13 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--train-fold", action="store_true")
     parser.add_argument("--infer-fold", action="store_true")
     parser.add_argument("--stitch-local", action="store_true")
+    parser.add_argument("--run-local-backbone", action="store_true")
     parser.add_argument("--stitch-and-infer", action="store_true")
     parser.add_argument("--ensemble-local", action="store_true")
     parser.add_argument("--backbone", choices=FULLRES_BACKBONE_ORDER, default=None)
     parser.add_argument("--backbones", nargs="+", choices=FULLRES_BACKBONE_ORDER, default=None)
     parser.add_argument("--fold", type=int, default=0)
+    parser.add_argument("--folds", nargs="+", type=int, default=[0, 1, 2, 3, 4])
     parser.add_argument("--num-workers", type=int, default=4)
     parser.add_argument("--infer-batch-size", type=int, default=128)
     parser.add_argument("--force", action="store_true")
@@ -533,6 +631,17 @@ def main() -> None:
             raise SystemExit("--stitch-local requires --backbone")
         stitch_backbone_local(backbone_key=args.backbone)
         return
+    if args.run_local_backbone:
+        if not args.backbone:
+            raise SystemExit("--run-local-backbone requires --backbone")
+        run_local_backbone(
+            backbone_key=args.backbone,
+            folds=tuple(args.folds),
+            num_workers=args.num_workers,
+            infer_batch_size=args.infer_batch_size,
+            force=args.force,
+        )
+        return
     if args.stitch_and_infer:
         if not args.backbone:
             raise SystemExit("--stitch-and-infer requires --backbone")
@@ -546,7 +655,8 @@ def main() -> None:
         ensemble_local()
         return
     raise SystemExit(
-        "Specify one of --cache-models, --train-fold, --infer-fold, --stitch-local, --stitch-and-infer, or --ensemble-local"
+        "Specify one of --cache-models, --train-fold, --infer-fold, --stitch-local, "
+        "--run-local-backbone, --stitch-and-infer, or --ensemble-local"
     )
 
 

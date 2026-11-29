@@ -1,0 +1,584 @@
+"""Push and monitor multi-GPU 2xT4 Kaggle kernels for full-res hedged 5-fold CV."""
+
+from __future__ import annotations
+
+import argparse
+import base64
+import json
+import re
+import shutil
+import subprocess
+import tarfile
+import tempfile
+import time
+from datetime import datetime
+from pathlib import Path
+
+from model.overnight import REPO_ROOT
+from model.overnight.backbones import FULLRES_BACKBONE_ORDER
+from model.overnight.run_fullres_hedged import FULLRES_OUT_ROOT, stitch_backbone_local
+
+DEFAULT_KAGGLE_USER = "pietrocarrucciu"
+DEFAULT_COMPETITION = "an2dl2627"
+DEFAULT_ACCELERATOR = "NvidiaTeslaT4"
+
+_KERNEL_SHORT_SLUGS = {
+    "convnext_large_320": "convnext320",
+    "dinov2_vitl14_336": "dinov2",
+    "eva02_large_336": "eva02",
+    "swin_large_384": "swin",
+    "convnextv2_large_320": "convnextv2",
+}
+
+
+def _log(msg: str, log_path: Path) -> None:
+    stamp = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+    line = f"[{stamp}] {msg}"
+    print(line, flush=True)
+    log_path.parent.mkdir(parents=True, exist_ok=True)
+    with log_path.open("a", encoding="utf-8") as f:
+        f.write(line + "\n")
+
+
+def _backbone_done_locally(backbone_key: str, out_root: Path = FULLRES_OUT_ROOT) -> bool:
+    edir = out_root / f"{backbone_key}__ce__hedged_gamma"
+    req = (
+        edir / "oof_metrics.json",
+        edir / "oof_clean_probs.npy",
+        edir / "oof_clean_logits.npy",
+        edir / "oof_overexposed_probs.npy",
+        edir / "oof_overexposed_restored_probs.npy",
+        edir / "test_probs.npy",
+        edir / "test_logits.npy",
+        edir / "test_probs_condrestore.npy",
+        edir / "test_logits_condrestore.npy",
+    )
+    return all(p.exists() for p in req)
+
+
+def _fold_done_locally(backbone_key: str, fold: int, out_root: Path = FULLRES_OUT_ROOT) -> bool:
+    edir = out_root / f"{backbone_key}__ce__hedged_gamma"
+    fdir = edir / f"fold{fold}"
+    req = (
+        fdir / "metrics.json",
+        fdir / "val_clean_probs_tta8.npy",
+        fdir / "val_clean_logits_tta8.npy",
+        fdir / "val_overexposed_probs_tta8.npy",
+        fdir / "val_overexposed_restored_probs_tta8.npy",
+        edir / f"fold{fold}_test_probs.npy",
+        edir / f"fold{fold}_test_logits.npy",
+        edir / f"fold{fold}_test_probs_condrestore.npy",
+        edir / f"fold{fold}_test_logits_condrestore.npy",
+    )
+    return all(p.exists() for p in req)
+
+
+def _kernel_slug(backbone_key: str, username: str = DEFAULT_KAGGLE_USER) -> tuple[str, str]:
+    short = _KERNEL_SHORT_SLUGS.get(backbone_key, re.sub(r"[^a-z0-9]+", "-", backbone_key.lower()).strip("-"))
+    title = f"spaghetti-fullres-{short}"
+    return f"{username}/{title}", title
+
+
+def _build_kaggle_bundle(tar_path: Path) -> Path:
+    include_paths = [
+        REPO_ROOT / "data",
+        REPO_ROOT / "eval",
+        REPO_ROOT / "model",
+        REPO_ROOT / "pyproject.toml",
+        REPO_ROOT / "artifacts" / "dataset" / "clean_folds.csv",
+        REPO_ROOT / "artifacts" / "dataset" / "overexposed_folds.csv",
+    ]
+    with tarfile.open(tar_path, "w:gz") as tf:
+        for src in include_paths:
+            if not src.exists():
+                raise FileNotFoundError(f"Required Kaggle bundle path missing: {src}")
+            if src.is_dir():
+                for item in sorted(src.rglob("*")):
+                    if not item.is_file():
+                        continue
+                    if "__pycache__" in item.parts or "gallery" in item.parts or item.suffix in (".pyc", ".pyo"):
+                        continue
+                    tf.add(item, arcname=str(item.relative_to(REPO_ROOT)), recursive=False)
+            else:
+                tf.add(src, arcname=str(src.relative_to(REPO_ROOT)), recursive=False)
+    return tar_path
+
+
+def generate_kaggle_main_py(
+    backbone_key: str,
+    bundle_b64: str,
+    competition: str = DEFAULT_COMPETITION,
+    infer_batch_size: int = 64,
+    num_workers: int = 2,
+) -> str:
+    """Render a self-contained Kaggle worker script supporting 2xT4 parallel folds."""
+    return f'''"""Auto-generated Kaggle full-res hedged worker for {backbone_key}."""
+
+from __future__ import annotations
+
+import base64
+import io
+import os
+import shutil
+import subprocess
+import sys
+import tarfile
+import threading
+import time
+from pathlib import Path
+
+BACKBONE_KEY = {backbone_key!r}
+COMPETITION = {competition!r}
+INFER_BATCH_SIZE = {int(infer_batch_size)}
+NUM_WORKERS = {int(num_workers)}
+WORK_DIR = Path("/kaggle/working/work")
+HF_CACHE_DIR = Path("/kaggle/working/hf_cache")
+BUNDLE_B64 = """{bundle_b64}"""
+
+
+def _extract_code() -> None:
+    if WORK_DIR.exists():
+        shutil.rmtree(WORK_DIR, ignore_errors=True)
+    WORK_DIR.mkdir(parents=True, exist_ok=True)
+    raw = base64.b64decode(BUNDLE_B64.encode("ascii"))
+    with tarfile.open(fileobj=io.BytesIO(raw), mode="r:gz") as tf:
+        tf.extractall(WORK_DIR)
+    print(f"[setup] Extracted code+splits into {{WORK_DIR}}", flush=True)
+
+
+def _find_competition_dir() -> Path:
+    candidates = [
+        Path("/kaggle/input") / COMPETITION,
+        Path("/kaggle/input/competitions") / COMPETITION,
+    ]
+    input_root = Path("/kaggle/input")
+    if input_root.exists():
+        candidates.extend(sorted(input_root.glob("*")))
+        for p in sorted(input_root.glob("*/*")):
+            if p.is_dir():
+                candidates.append(p)
+    for cand in candidates:
+        if (cand / "train" / "train_00000.png").is_file() and (cand / "test" / "test_00000.png").is_file():
+            return cand
+    for hit in input_root.rglob("train_00000.png"):
+        if hit.parent.name == "train":
+            cand = hit.parent.parent
+            if (cand / "test" / "test_00000.png").is_file():
+                return cand
+    raise FileNotFoundError(f"Could not locate competition data for {{COMPETITION}} under /kaggle/input")
+
+
+def _link_dataset() -> None:
+    comp_dir = _find_competition_dir()
+    ds_dir = WORK_DIR / "artifacts" / "dataset"
+    ds_dir.mkdir(parents=True, exist_ok=True)
+    for name in ("train", "test", "train.csv", "sample_submission.csv"):
+        src = comp_dir / name
+        dst = ds_dir / name
+        if not src.exists():
+            raise FileNotFoundError(f"Missing competition input {{src}}")
+        if dst.is_symlink() or dst.is_file():
+            dst.unlink()
+        elif dst.is_dir():
+            shutil.rmtree(dst)
+        dst.symlink_to(src)
+    assert (ds_dir / "train" / "train_04327.png").exists()
+    assert (ds_dir / "test" / "test_14735.png").exists()
+    assert (ds_dir / "clean_folds.csv").is_file()
+    assert (ds_dir / "overexposed_folds.csv").is_file()
+    print(f"[setup] Linked competition data from {{comp_dir}}", flush=True)
+
+
+def _ensure_deps() -> None:
+    need_timm = False
+    try:
+        import timm
+        parts = tuple(int(p) for p in timm.__version__.split(".")[:3] if p.isdigit())
+        if parts < (1, 0, 31):
+            need_timm = True
+    except Exception:
+        need_timm = True
+    if need_timm:
+        subprocess.check_call([sys.executable, "-m", "pip", "install", "-q", "timm>=1.0.31"])
+
+    import torch
+    import timm
+    print("[env]", subprocess.check_output(["nvidia-smi", "--query-gpu=name,memory.total", "--format=csv,noheader"], text=True).strip(), flush=True)
+    print(f"[env] torch={{torch.__version__}} gpus={{torch.cuda.device_count()}} timm={{timm.__version__}}", flush=True)
+
+
+def _base_env(gpu_id: str | None = None) -> dict[str, str]:
+    env = os.environ.copy()
+    env["PYTHONUNBUFFERED"] = "1"
+    env["PYTHONPATH"] = str(WORK_DIR)
+    env["HF_HOME"] = str(HF_CACHE_DIR)
+    if gpu_id is not None:
+        env["CUDA_VISIBLE_DEVICES"] = str(gpu_id)
+    return env
+
+
+def _stream_proc(tag: str, cmd: list[str], env: dict[str, str]) -> subprocess.Popen[str]:
+    return subprocess.Popen(
+        cmd,
+        cwd=str(WORK_DIR),
+        env=env,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+        text=True,
+        bufsize=1,
+    )
+
+
+def _pump(tag: str, proc: subprocess.Popen[str]) -> None:
+    assert proc.stdout is not None
+    for line in proc.stdout:
+        print(f"[{{tag}}] {{line}}", end="", flush=True)
+
+
+def main() -> None:
+    t0 = time.perf_counter()
+    HF_CACHE_DIR.mkdir(parents=True, exist_ok=True)
+    _extract_code()
+    _link_dataset()
+    _ensure_deps()
+
+    import torch
+
+    n_gpus = torch.cuda.device_count()
+    subprocess.check_call(
+        [sys.executable, "-u", "-m", "model.overnight.run_fullres_hedged", "--cache-models", "--backbones", BACKBONE_KEY],
+        cwd=str(WORK_DIR),
+        env=_base_env(),
+    )
+
+    if n_gpus >= 2:
+        p0 = _stream_proc(
+            "gpu0",
+            [
+                sys.executable, "-u", "-m", "model.overnight.run_fullres_hedged",
+                "--run-local-backbone", "--backbone", BACKBONE_KEY,
+                "--folds", "0", "2", "4",
+                "--num-workers", str(NUM_WORKERS),
+                "--infer-batch-size", str(INFER_BATCH_SIZE),
+            ],
+            env=_base_env("0"),
+        )
+        p1 = _stream_proc(
+            "gpu1",
+            [
+                sys.executable, "-u", "-m", "model.overnight.run_fullres_hedged",
+                "--run-local-backbone", "--backbone", BACKBONE_KEY,
+                "--folds", "1", "3",
+                "--num-workers", str(NUM_WORKERS),
+                "--infer-batch-size", str(INFER_BATCH_SIZE),
+            ],
+            env=_base_env("1"),
+        )
+        t_a = threading.Thread(target=_pump, args=("gpu0", p0), daemon=True)
+        t_b = threading.Thread(target=_pump, args=("gpu1", p1), daemon=True)
+        t_a.start()
+        t_b.start()
+        while True:
+            rc0 = p0.poll()
+            rc1 = p1.poll()
+            if rc0 is not None and rc0 != 0:
+                p1.terminate()
+                break
+            if rc1 is not None and rc1 != 0:
+                p0.terminate()
+                break
+            if rc0 is not None and rc1 is not None:
+                break
+            time.sleep(2.0)
+        rc0 = p0.wait()
+        rc1 = p1.wait()
+        t_a.join(timeout=5)
+        t_b.join(timeout=5)
+        if rc0 != 0 or rc1 != 0:
+            raise RuntimeError(f"Dual-GPU workers failed: rc0={{rc0}}, rc1={{rc1}}")
+    else:
+        subprocess.check_call(
+            [
+                sys.executable, "-u", "-m", "model.overnight.run_fullres_hedged",
+                "--run-local-backbone", "--backbone", BACKBONE_KEY,
+                "--folds", "0", "1", "2", "3", "4",
+                "--num-workers", str(NUM_WORKERS),
+                "--infer-batch-size", str(INFER_BATCH_SIZE),
+            ],
+            cwd=str(WORK_DIR),
+            env=_base_env("0" if n_gpus == 1 else None),
+        )
+
+    subprocess.check_call(
+        [sys.executable, "-u", "-m", "model.overnight.run_fullres_hedged", "--stitch-local", "--backbone", BACKBONE_KEY],
+        cwd=str(WORK_DIR),
+        env=_base_env(),
+    )
+
+    exp_dir = WORK_DIR / "artifacts" / "overnight_291126" / f"{{BACKBONE_KEY}}__ce__hedged_gamma"
+    assert (exp_dir / "oof_metrics.json").is_file()
+    out_tar = Path("/kaggle/working") / f"sync_{{BACKBONE_KEY}}.tar.gz"
+    tmp_tar = Path("/kaggle/working") / f"sync_{{BACKBONE_KEY}}.tmp.tar.gz"
+    out_base = WORK_DIR / "artifacts" / "overnight_291126"
+    with tarfile.open(tmp_tar, "w:gz") as tf:
+        for fpath in sorted(exp_dir.rglob("*")):
+            if not fpath.is_file() or fpath.suffix == ".pt" or ".tmp" in fpath.name:
+                continue
+            tf.add(fpath, arcname=str(fpath.relative_to(out_base)))
+    tmp_tar.replace(out_tar)
+    shutil.copy2(exp_dir / "oof_metrics.json", Path("/kaggle/working") / f"oof_metrics_{{BACKBONE_KEY}}.json")
+
+    shutil.rmtree(WORK_DIR, ignore_errors=True)
+    shutil.rmtree(HF_CACHE_DIR, ignore_errors=True)
+    print(f"[done] Packed {{out_tar}} ({{out_tar.stat().st_size / 1e6:.2f}} MB) in {{(time.perf_counter()-t0)/60:.1f}}m", flush=True)
+
+
+if __name__ == "__main__":
+    main()
+'''
+
+
+def stage_kaggle_kernel(
+    backbone_key: str,
+    stage_root: Path,
+    username: str = DEFAULT_KAGGLE_USER,
+    competition: str = DEFAULT_COMPETITION,
+    infer_batch_size: int = 64,
+    num_workers: int = 2,
+) -> tuple[Path, str]:
+    """Create Kaggle kernel script + metadata directory for ``backbone_key``."""
+    slug, title = _kernel_slug(backbone_key, username=username)
+    kdir = stage_root / title
+    if kdir.exists():
+        shutil.rmtree(kdir)
+    kdir.mkdir(parents=True, exist_ok=True)
+
+    with tempfile.TemporaryDirectory(prefix="kg_bundle_") as tmp:
+        tar_path = _build_kaggle_bundle(Path(tmp) / "bundle.tar.gz")
+        b64 = base64.b64encode(tar_path.read_bytes()).decode("ascii")
+
+    main_src = generate_kaggle_main_py(
+        backbone_key=backbone_key,
+        bundle_b64=b64,
+        competition=competition,
+        infer_batch_size=infer_batch_size,
+        num_workers=num_workers,
+    )
+    (kdir / "main.py").write_text(main_src, encoding="utf-8")
+
+    meta = {
+        "id": slug,
+        "title": title,
+        "code_file": "main.py",
+        "language": "python",
+        "kernel_type": "script",
+        "is_private": True,
+        "enable_gpu": True,
+        "enable_tpu": False,
+        "enable_internet": True,
+        "dataset_sources": [],
+        "competition_sources": [competition],
+        "kernel_sources": [],
+    }
+    (kdir / "kernel-metadata.json").write_text(json.dumps(meta, indent=2) + "\n", encoding="utf-8")
+    return kdir, slug
+
+
+def _parse_kernel_status(text: str) -> str:
+    upper = text.upper()
+    for state in ("COMPLETE", "ERROR", "CANCEL_ACKNOWLEDGED", "CANCEL_REQUESTED", "RUNNING", "QUEUED"):
+        if state in upper:
+            return state
+    return "UNKNOWN"
+
+
+def _run_kaggle(args: list[str], timeout: int = 180) -> subprocess.CompletedProcess[str]:
+    return subprocess.run(
+        ["kaggle", *args],
+        text=True,
+        capture_output=True,
+        check=False,
+        timeout=timeout,
+    )
+
+
+def _is_concurrency_refusal(text: str) -> bool:
+    low = text.lower()
+    markers = ("maximum", "concurrent", "limit", "active", "already running", "quota")
+    return any(m in low for m in markers)
+
+
+def run_kaggle_backbones(
+    backbones: tuple[str, ...],
+    accelerator: str = DEFAULT_ACCELERATOR,
+    username: str = DEFAULT_KAGGLE_USER,
+    competition: str = DEFAULT_COMPETITION,
+    infer_batch_size: int = 64,
+    num_workers: int = 2,
+    poll_interval: int = 60,
+    max_hours: float = 11.5,
+    force: bool = False,
+) -> dict[str, dict]:
+    """Push Kaggle GPU kernels for pending backbones, poll status, and sync outputs locally."""
+    FULLRES_OUT_ROOT.mkdir(parents=True, exist_ok=True)
+    log_path = FULLRES_OUT_ROOT / "kaggle_driver.log"
+    stage_root = FULLRES_OUT_ROOT / "_kaggle_stage"
+
+    pending: list[str] = []
+    for bkey in backbones:
+        if not force and _backbone_done_locally(bkey):
+            _log(f"[local] {bkey} already complete; skipping.", log_path)
+            continue
+        if not force and all(_fold_done_locally(bkey, f) for f in range(5)):
+            _log(f"[local] {bkey} folds 0..4 complete locally; stitching locally.", log_path)
+            stitch_backbone_local(bkey)
+            continue
+        pending.append(bkey)
+
+    if not pending:
+        _log("All requested Kaggle backbones already complete locally.", log_path)
+        return {}
+
+    staged: dict[str, tuple[Path, str]] = {}
+    for bkey in pending:
+        kdir, slug = stage_kaggle_kernel(
+            backbone_key=bkey,
+            stage_root=stage_root,
+            username=username,
+            competition=competition,
+            infer_batch_size=infer_batch_size,
+            num_workers=num_workers,
+        )
+        staged[bkey] = (kdir, slug)
+        _log(f"Staged {bkey} -> {slug} ({(kdir / 'main.py').stat().st_size / 1e3:.1f} KB)", log_path)
+
+    active: dict[str, str] = {}
+    deferred: list[str] = []
+    for bkey in pending:
+        kdir, slug = staged[bkey]
+        res = _run_kaggle(["kernels", "push", "-p", str(kdir), "--accelerator", accelerator], timeout=180)
+        combined = ((res.stdout or "") + "\n" + (res.stderr or "")).strip()
+        if res.returncode == 0:
+            active[bkey] = slug
+            _log(f"Pushed {bkey} ({slug}, {accelerator}): {combined}", log_path)
+        elif active and _is_concurrency_refusal(combined):
+            deferred.append(bkey)
+            _log(f"Deferred {bkey} after concurrent kernel refusal: {combined}", log_path)
+        else:
+            raise RuntimeError(f"kaggle kernels push failed for {bkey} ({slug}):\n{combined}")
+
+    results: dict[str, dict] = {}
+    errors: list[str] = []
+    t_start = time.perf_counter()
+    last_states: dict[str, str] = {}
+
+    while active or deferred:
+        while deferred and not active:
+            bkey = deferred.pop(0)
+            kdir, slug = staged[bkey]
+            res = _run_kaggle(["kernels", "push", "-p", str(kdir), "--accelerator", accelerator], timeout=180)
+            combined = ((res.stdout or "") + "\n" + (res.stderr or "")).strip()
+            if res.returncode != 0:
+                raise RuntimeError(f"Deferred kaggle kernels push failed for {bkey} ({slug}):\n{combined}")
+            active[bkey] = slug
+            _log(f"Pushed deferred {bkey} ({slug}, {accelerator}): {combined}", log_path)
+
+        elapsed_h = (time.perf_counter() - t_start) / 3600.0
+        if elapsed_h >= max_hours:
+            raise TimeoutError(f"Kaggle driver exceeded max_hours={max_hours:.1f}h with active={active}")
+
+        finished_now: list[str] = []
+        for bkey, slug in list(active.items()):
+            st_res = _run_kaggle(["kernels", "status", slug], timeout=60)
+            st_text = ((st_res.stdout or "") + "\n" + (st_res.stderr or "")).strip()
+            state = _parse_kernel_status(st_text)
+            if last_states.get(bkey) != state:
+                last_states[bkey] = state
+                _log(f"Status {bkey} ({slug}): {state} | {st_text}", log_path)
+
+            if state == "COMPLETE":
+                dl_dir = stage_root / f"dl_{bkey}"
+                if dl_dir.exists():
+                    shutil.rmtree(dl_dir)
+                dl_dir.mkdir(parents=True, exist_ok=True)
+                dl_res = _run_kaggle(["kernels", "output", slug, "-p", str(dl_dir), "--force"], timeout=600)
+                if dl_res.returncode != 0:
+                    raise RuntimeError(
+                        f"Failed downloading Kaggle output for {bkey} ({slug}):\n{dl_res.stdout}\n{dl_res.stderr}"
+                    )
+                tar_hits = list(dl_dir.rglob(f"sync_{bkey}.tar.gz"))
+                if not tar_hits:
+                    raise FileNotFoundError(f"Missing sync_{bkey}.tar.gz in Kaggle output dir {dl_dir}")
+                with tarfile.open(tar_hits[0], "r:gz") as tf:
+                    tf.extractall(FULLRES_OUT_ROOT)
+                if not _backbone_done_locally(bkey):
+                    stitch_backbone_local(bkey)
+                if not _backbone_done_locally(bkey):
+                    raise RuntimeError(f"Extracted Kaggle archive for {bkey} missing required OOF/test arrays.")
+                oof = json.loads((FULLRES_OUT_ROOT / f"{bkey}__ce__hedged_gamma" / "oof_metrics.json").read_text())
+                results[bkey] = oof
+                _log(
+                    f"[OOF] {bkey} synced from Kaggle | clean_wf1={oof['clean_oof_weighted_f1']:.4f} "
+                    f"macro={oof['clean_oof_macro_f1']:.4f} "
+                    f"ov_raw={oof['overexposed_oof_weighted_f1']:.4f} "
+                    f"ov_restored={oof['overexposed_restored_oof_weighted_f1']:.4f}",
+                    log_path,
+                )
+                finished_now.append(bkey)
+
+            elif state in ("ERROR", "CANCEL_ACKNOWLEDGED"):
+                dl_dir = stage_root / f"err_{bkey}"
+                dl_dir.mkdir(parents=True, exist_ok=True)
+                _run_kaggle(["kernels", "output", slug, "-p", str(dl_dir), "--force"], timeout=120)
+                log_tail = ""
+                for lf in sorted(dl_dir.rglob("*.log")):
+                    log_tail += f"\n--- {lf.name} ---\n" + lf.read_text(encoding="utf-8", errors="replace")[-3000:]
+                msg = f"Kaggle kernel {bkey} ({slug}) ended with {state}: {st_text}{log_tail}"
+                _log(msg, log_path)
+                errors.append(msg)
+                finished_now.append(bkey)
+
+        for bkey in finished_now:
+            active.pop(bkey, None)
+
+        if active:
+            time.sleep(poll_interval)
+
+    if errors:
+        raise RuntimeError("\n".join(errors))
+    return results
+
+
+def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
+    """Parse CLI arguments for the Kaggle multi-GPU runner."""
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--backbones", nargs="+", choices=FULLRES_BACKBONE_ORDER, required=True)
+    parser.add_argument("--accelerator", default=DEFAULT_ACCELERATOR)
+    parser.add_argument("--username", default=DEFAULT_KAGGLE_USER)
+    parser.add_argument("--competition", default=DEFAULT_COMPETITION)
+    parser.add_argument("--infer-batch-size", type=int, default=64)
+    parser.add_argument("--num-workers", type=int, default=2)
+    parser.add_argument("--poll-interval", type=int, default=60)
+    parser.add_argument("--max-hours", type=float, default=11.5)
+    parser.add_argument("--force", action="store_true")
+    return parser.parse_args(argv)
+
+
+def main() -> None:
+    """CLI entry point."""
+    args = parse_args()
+    run_kaggle_backbones(
+        backbones=tuple(args.backbones),
+        accelerator=args.accelerator,
+        username=args.username,
+        competition=args.competition,
+        infer_batch_size=args.infer_batch_size,
+        num_workers=args.num_workers,
+        poll_interval=args.poll_interval,
+        max_hours=args.max_hours,
+        force=args.force,
+    )
+
+
+if __name__ == "__main__":
+    main()

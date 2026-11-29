@@ -26,6 +26,7 @@ from model.overnight.backbones import (
     build_llrd_param_groups,
     freeze_backbone_for_stage1,
     get_backbone_spec,
+    select_amp_dtype,
     unfreeze_all,
 )
 from model.overnight.losses import (
@@ -121,6 +122,7 @@ def _evaluate_loader(
     channels_last: bool,
 ) -> tuple[float, dict]:
     model.eval()
+    amp_dtype = select_amp_dtype(device)
     total_loss = 0.0
     total_n = 0
     targets: list[np.ndarray] = []
@@ -131,7 +133,7 @@ def _evaluate_loader(
         if channels_last:
             x = x.contiguous(memory_format=torch.channels_last)
         y = y.to(device, non_blocking=True)
-        with torch.amp.autocast(device_type=device.type, dtype=torch.bfloat16, enabled=use_amp):
+        with torch.amp.autocast(device_type=device.type, dtype=amp_dtype, enabled=use_amp):
             logits = model(x).float()
             loss = F.cross_entropy(logits, y)
         bs = x.size(0)
@@ -182,8 +184,10 @@ def _run_train_epoch(
     grad_accum: int,
     rng: np.random.Generator,
     teacher_logits_table: torch.Tensor | None = None,
+    scaler: torch.amp.GradScaler | None = None,
 ) -> float:
     model.train()
+    amp_dtype = select_amp_dtype(device)
     trainable_params = [p for p in model.parameters() if p.requires_grad]
     n_batches = len(loader)
     if n_batches == 0:
@@ -222,21 +226,31 @@ def _run_train_epoch(
         if channels_last:
             x = x.contiguous(memory_format=torch.channels_last)
 
-        with torch.amp.autocast(device_type=device.type, dtype=torch.bfloat16, enabled=use_amp):
+        with torch.amp.autocast(device_type=device.type, dtype=amp_dtype, enabled=use_amp):
             logits = model(x)
-            loss = _compute_train_loss(cfg, logits, y_soft, w, t_logits)
+            loss = _compute_train_loss(cfg, logits.float(), y_soft, w, t_logits)
 
         if not torch.isfinite(loss):
             raise RuntimeError(f"Non-finite loss ({loss.item()}) in {cfg.experiment_name} fold {cfg.fold}.")
 
-        (loss / float(window)).backward()
+        scaled_loss = loss / float(window)
+        if scaler is not None:
+            scaler.scale(scaled_loss).backward()
+        else:
+            scaled_loss.backward()
         bs = x.size(0)
         loss_sum += float(loss.item()) * bs
         sample_n += bs
 
         if (b_idx + 1) % grad_accum == 0 or (b_idx + 1) == n_batches:
-            torch.nn.utils.clip_grad_norm_(trainable_params, max_norm=1.0)
-            optimizer.step()
+            if scaler is not None:
+                scaler.unscale_(optimizer)
+                torch.nn.utils.clip_grad_norm_(trainable_params, max_norm=1.0)
+                scaler.step(optimizer)
+                scaler.update()
+            else:
+                torch.nn.utils.clip_grad_norm_(trainable_params, max_norm=1.0)
+                optimizer.step()
 
     return loss_sum / max(1, sample_n)
 
@@ -360,7 +374,9 @@ def _train_overnight_fold_once(
     rng = np.random.default_rng(cfg.seed + cfg.fold)
 
     use_amp = device.type == "cuda"
-    use_fused = device.type == "cuda"
+    amp_dtype = select_amp_dtype(device)
+    use_fused = use_amp and (amp_dtype == torch.bfloat16)
+    scaler = torch.amp.GradScaler("cuda") if (use_amp and amp_dtype == torch.float16) else None
     if use_amp:
         torch.cuda.reset_peak_memory_stats(device)
 
@@ -519,6 +535,7 @@ def _train_overnight_fold_once(
             grad_accum=grad_accum,
             rng=rng,
             teacher_logits_table=teacher_logits_table,
+            scaler=scaler,
         )
         scheduler.step()
 
