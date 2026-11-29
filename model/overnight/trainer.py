@@ -308,9 +308,10 @@ def train_overnight_fold(
     attempts: list[tuple[int, int, bool]] = [(batch_size, grad_accum, grad_ckpt)]
     if not grad_ckpt:
         attempts.append((batch_size, grad_accum, True))
-    if batch_size > 8:
-        new_bs = max(8, batch_size // 2)
-        attempts.append((new_bs, max(1, 32 // new_bs), True))
+    cur = batch_size
+    while cur > 4:
+        cur = max(4, cur // 2)
+        attempts.append((cur, max(1, 32 // cur), True))
 
     for idx, (cur_bs, cur_accum, cur_gc) in enumerate(attempts):
         try:

@@ -220,6 +220,7 @@ def _base_env(gpu_id: str | None = None) -> dict[str, str]:
     env["PYTHONUNBUFFERED"] = "1"
     env["PYTHONPATH"] = str(WORK_DIR)
     env["HF_HOME"] = str(HF_CACHE_DIR)
+    env.setdefault("PYTORCH_CUDA_ALLOC_CONF", "expandable_segments:True")
     if gpu_id is not None:
         env["CUDA_VISIBLE_DEVICES"] = str(gpu_id)
     return env
