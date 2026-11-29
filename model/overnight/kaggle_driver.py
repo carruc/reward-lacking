@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import base64
+import hashlib
 import json
 import os
 import re
@@ -110,19 +111,30 @@ def _build_kaggle_bundle(tar_path: Path) -> Path:
     return tar_path
 
 
+def _sha256_file(path: Path) -> str:
+    return hashlib.sha256(path.read_bytes()).hexdigest()
+
+
 def generate_kaggle_main_py(
     backbone_key: str,
     bundle_b64: str,
     competition: str = DEFAULT_COMPETITION,
     infer_batch_size: int = 64,
     num_workers: int = 2,
+    expected_clean_sha: str = "",
+    expected_ov_sha: str = "",
 ) -> str:
     """Render a self-contained Kaggle worker script supporting 2xT4 parallel folds."""
+    if not expected_clean_sha:
+        expected_clean_sha = _sha256_file(REPO_ROOT / "artifacts" / "dataset" / "clean_folds.csv")
+    if not expected_ov_sha:
+        expected_ov_sha = _sha256_file(REPO_ROOT / "artifacts" / "dataset" / "overexposed_folds.csv")
     return f'''"""Auto-generated Kaggle full-res hedged worker for {backbone_key}."""
 
 from __future__ import annotations
 
 import base64
+import hashlib
 import io
 import os
 import shutil
@@ -138,6 +150,8 @@ BACKBONE_KEY = {backbone_key!r}
 COMPETITION = {competition!r}
 INFER_BATCH_SIZE = {int(infer_batch_size)}
 NUM_WORKERS = {int(num_workers)}
+EXPECTED_CLEAN_SHA = {expected_clean_sha!r}
+EXPECTED_OV_SHA = {expected_ov_sha!r}
 WORK_DIR = Path("/tmp/kg_work")
 HF_CACHE_DIR = Path("/tmp/kg_hf_cache")
 BUNDLE_B64 = """{bundle_b64}"""
@@ -200,6 +214,31 @@ def _link_dataset() -> None:
     assert (ds_dir / "test" / "test_14735.png").exists()
     assert (ds_dir / "clean_folds.csv").is_file()
     assert (ds_dir / "overexposed_folds.csv").is_file()
+
+
+def _verify_splits() -> None:
+    ds_dir = WORK_DIR / "artifacts" / "dataset"
+    clean_p = ds_dir / "clean_folds.csv"
+    ov_p = ds_dir / "overexposed_folds.csv"
+
+    def sha(p: Path) -> str:
+        return hashlib.sha256(p.read_bytes()).hexdigest()
+
+    c0, o0 = sha(clean_p), sha(ov_p)
+    assert c0 == EXPECTED_CLEAN_SHA, f"clean_folds.csv hash mismatch before ensure_splits: {{c0}} != {{EXPECTED_CLEAN_SHA}}"
+    assert o0 == EXPECTED_OV_SHA, f"overexposed_folds.csv hash mismatch before ensure_splits: {{o0}} != {{EXPECTED_OV_SHA}}"
+    if str(WORK_DIR) not in sys.path:
+        sys.path.insert(0, str(WORK_DIR))
+    os.chdir(WORK_DIR)
+    from model.overnight.splits import ensure_splits
+
+    clean_df, ov_df = ensure_splits()
+    c1, o1 = sha(clean_p), sha(ov_p)
+    assert c1 == EXPECTED_CLEAN_SHA, f"clean_folds.csv mutated by ensure_splits: {{c1}} != {{EXPECTED_CLEAN_SHA}}"
+    assert o1 == EXPECTED_OV_SHA, f"overexposed_folds.csv mutated by ensure_splits: {{o1}} != {{EXPECTED_OV_SHA}}"
+    clean_counts = {{int(k): int(v) for k, v in sorted(clean_df["fold"].value_counts().to_dict().items())}}
+    ov_counts = {{int(k): int(v) for k, v in sorted(ov_df["matched_fold"].value_counts().to_dict().items())}}
+    print(f"SPLITS_VERIFIED clean_counts={{clean_counts}} ov_counts={{ov_counts}}", flush=True)
 
 
 def _setup_offline_cache() -> None:
@@ -306,6 +345,7 @@ def main() -> None:
     HF_CACHE_DIR.mkdir(parents=True, exist_ok=True)
     _extract_code()
     _link_dataset()
+    _verify_splits()
     _setup_offline_cache()
     _ensure_deps()
 
@@ -624,6 +664,8 @@ def stage_kaggle_kernel(
         competition=competition,
         infer_batch_size=infer_batch_size,
         num_workers=num_workers,
+        expected_clean_sha=_sha256_file(REPO_ROOT / "artifacts" / "dataset" / "clean_folds.csv"),
+        expected_ov_sha=_sha256_file(REPO_ROOT / "artifacts" / "dataset" / "overexposed_folds.csv"),
     )
     (kdir / "main.py").write_text(main_src, encoding="utf-8")
 
