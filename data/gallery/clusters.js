@@ -31,6 +31,11 @@
     other: "#475569",
   };
 
+  const OVEREXPOSED_COLORS = {
+    overexposed: "#f59e0b",
+    other: "#475569",
+  };
+
   const SPLIT_OPTIONS = [
     ["all", "All"],
     ["train", "Train"],
@@ -197,6 +202,10 @@
       case "tag_alien": {
         const id = samples.ids[i];
         return App().hasTag(id, "alien") ? ALIEN_COLORS.alien : ALIEN_COLORS.other;
+      }
+      case "tag_overexposed": {
+        const id = samples.ids[i];
+        return App().hasTag(id, "overexposed") ? OVEREXPOSED_COLORS.overexposed : OVEREXPOSED_COLORS.other;
       }
       case "overlap": {
         const arr = state.overlap && state.overlap.per_sample_k20 && state.overlap.per_sample_k20.mean_pairwise;
@@ -679,6 +688,7 @@
       error: "Prediction Errors",
       sky_med: "Sky Median",
       tag_alien: "Tag: alien",
+      tag_overexposed: "Tag: overexposed",
       overlap: "k-NN@20 Overlap",
     };
     let bodyHtml = "";
@@ -713,6 +723,11 @@
         bodyHtml = `<div class="cl-legend-items">
           <div class="cl-legend-item"><span class="cl-swatch" style="background:${ALIEN_COLORS.alien}"></span><span>Tagged: alien</span></div>
           <div class="cl-legend-item"><span class="cl-swatch" style="background:${ALIEN_COLORS.other}"></span><span>Not tagged alien</span></div>
+        </div>`;
+      } else if (state.colorBy === "tag_overexposed") {
+        bodyHtml = `<div class="cl-legend-items">
+          <div class="cl-legend-item"><span class="cl-swatch" style="background:${OVEREXPOSED_COLORS.overexposed}"></span><span>Tagged: overexposed</span></div>
+          <div class="cl-legend-item"><span class="cl-swatch" style="background:${OVEREXPOSED_COLORS.other}"></span><span>Not tagged overexposed</span></div>
         </div>`;
       } else if (state.colorBy === "conf") {
         bodyHtml = `<div class="cl-legend-ramp">
@@ -1628,7 +1643,7 @@
 
     App().onAnnotationsChanged(() => {
       if (!state.initialized) return;
-      if (state.colorBy === "tag_alien") scheduleRender();
+      if (state.colorBy === "tag_alien" || state.colorBy === "tag_overexposed") scheduleRender();
       if (state.inspectorMode === "sample" && state.pinnedIndex >= 0 && !$("#cl-inspector").hidden) {
         renderSampleFocusHeader(state.pinnedIndex, state.pinnedProbs);
       }

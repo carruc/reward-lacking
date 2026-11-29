@@ -308,6 +308,7 @@
         <option value="error">Prediction Errors</option>
         <option value="sky_med">Sky Median</option>
         <option value="tag_alien">Tag: alien</option>
+        <option value="tag_overexposed">Tag: overexposed</option>
         <option value="overlap">Cross-Model k-NN Overlap</option>
       </select>
     </div>
@@ -589,6 +590,8 @@ function applyFilters() {
     if (sub && !sub.has(m.id)) continue;
     if (state.tag === "alien" && !hasTag(m.id, QUICK_TAG)) continue;
     if (state.tag === "not-alien" && hasTag(m.id, QUICK_TAG)) continue;
+    if (state.tag === "overexposed" && !hasTag(m.id, "overexposed")) continue;
+    if (state.tag === "not-overexposed" && hasTag(m.id, "overexposed")) continue;
     if (state.split !== "all" && m.split !== state.split) continue;
     if (state.cls !== "all" && m.label !== state.cls) continue; // test items have no label -> excluded
     if (q && !m.id.includes(q)) continue;
@@ -756,7 +759,7 @@ new IntersectionObserver((entries) => {
 }, { rootMargin: "1400px" }).observe(sentinel);
 
 /* ---------- labels (right-click) ---------- */
-const SUGGESTED_TAGS = ["alien", "superexposed", "duplicate", "corrupted", "mislabelled"];
+const SUGGESTED_TAGS = ["alien", "overexposed", "duplicate", "corrupted", "mislabelled"];
 const LOCAL_KEY = "galaxy-gallery-annotations";
 let annotations = {};      // image id -> array of labels (loaded from the server, mirrored to localStorage)
 let apiAlive = true;       // false when no /api backend (e.g. served by a plain http.server)
@@ -780,14 +783,17 @@ const setStatus = (text) => {
 };
 const countTagged = () => Object.values(annotations).filter((tags) => tags.length > 0).length;
 
-/* alien / not-alien filter chips; counts follow the current annotations */
+/* alien / overexposed tag filter chips; counts follow the current annotations */
 function buildTagChips() {
   const sc = $("#tagChips");
   sc.innerHTML = "";
   const nAlien = manifest.filter((m) => hasTag(m.id, QUICK_TAG)).length;
+  const nOverexposed = manifest.filter((m) => hasTag(m.id, "overexposed")).length;
   const opts = [["all", "any tag", manifest.length],
                 ["alien", "alien", nAlien],
-                ["not-alien", "not alien", manifest.length - nAlien]];
+                ["not-alien", "not alien", manifest.length - nAlien],
+                ["overexposed", "overexposed", nOverexposed],
+                ["not-overexposed", "not overexposed", manifest.length - nOverexposed]];
   for (const [val, label, n] of opts) {
     const b = document.createElement("button");
     b.className = "chip"; b.dataset.tag = val;
