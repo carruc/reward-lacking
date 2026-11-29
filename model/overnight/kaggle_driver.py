@@ -420,7 +420,7 @@ def ensure_kaggle_dataset(
                 _log(f"Dataset {ref} status: {cur_text}", log_path)
         if cur.returncode == 0 and "ready" in low:
             return ref
-        if "error" in low:
+        if cur.returncode == 0 and "error" in low:
             raise RuntimeError(f"Kaggle dataset {ref} processing failed: {cur_text}")
         time.sleep(15)
 
