@@ -20,6 +20,7 @@ from model.overnight.run_fullres_hedged import FULLRES_OUT_ROOT, stitch_backbone
 
 DEFAULT_KAGGLE_USER = "pietrocarrucciu"
 DEFAULT_COMPETITION = "an2dl2627"
+DEFAULT_DATASET_SLUG = "spaghetti-an2dl2627-dataset"
 DEFAULT_ACCELERATOR = "NvidiaTeslaT4"
 
 _KERNEL_SHORT_SLUGS = {
@@ -125,6 +126,7 @@ import sys
 import tarfile
 import threading
 import time
+import zipfile
 from pathlib import Path
 
 BACKBONE_KEY = {backbone_key!r}
@@ -137,8 +139,6 @@ BUNDLE_B64 = """{bundle_b64}"""
 
 
 def _extract_code() -> None:
-    if WORK_DIR.exists():
-        shutil.rmtree(WORK_DIR, ignore_errors=True)
     WORK_DIR.mkdir(parents=True, exist_ok=True)
     raw = base64.b64decode(BUNDLE_B64.encode("ascii"))
     with tarfile.open(fileobj=io.BytesIO(raw), mode="r:gz") as tf:
@@ -146,47 +146,55 @@ def _extract_code() -> None:
     print(f"[setup] Extracted code+splits into {{WORK_DIR}}", flush=True)
 
 
-def _find_competition_dir() -> Path:
-    candidates = [
-        Path("/kaggle/input") / COMPETITION,
-        Path("/kaggle/input/competitions") / COMPETITION,
-    ]
-    input_root = Path("/kaggle/input")
-    if input_root.exists():
-        candidates.extend(sorted(input_root.glob("*")))
-        for p in sorted(input_root.glob("*/*")):
-            if p.is_dir():
-                candidates.append(p)
-    for cand in candidates:
-        if (cand / "train" / "train_00000.png").is_file() and (cand / "test" / "test_00000.png").is_file():
-            return cand
-    for hit in input_root.rglob("train_00000.png"):
-        if hit.parent.name == "train":
-            cand = hit.parent.parent
-            if (cand / "test" / "test_00000.png").is_file():
-                return cand
-    raise FileNotFoundError(f"Could not locate competition data for {{COMPETITION}} under /kaggle/input")
-
-
 def _link_dataset() -> None:
-    comp_dir = _find_competition_dir()
     ds_dir = WORK_DIR / "artifacts" / "dataset"
     ds_dir.mkdir(parents=True, exist_ok=True)
-    for name in ("train", "test", "train.csv", "sample_submission.csv"):
-        src = comp_dir / name
-        dst = ds_dir / name
-        if not src.exists():
-            raise FileNotFoundError(f"Missing competition input {{src}}")
-        if dst.is_symlink() or dst.is_file():
-            dst.unlink()
-        elif dst.is_dir():
-            shutil.rmtree(dst)
-        dst.symlink_to(src)
+    input_root = Path("/kaggle/input")
+
+    comp_dir = None
+    if input_root.exists():
+        for hit in sorted(input_root.rglob("train_00000.png")):
+            if hit.parent.name == "train":
+                cand = hit.parent.parent
+                if (cand / "test" / "test_00000.png").is_file():
+                    comp_dir = cand
+                    break
+
+    if comp_dir is not None:
+        for name in ("train", "test", "train.csv", "sample_submission.csv"):
+            src = comp_dir / name
+            dst = ds_dir / name
+            if not src.exists():
+                raise FileNotFoundError(f"Missing competition input {{src}}")
+            if dst.is_symlink() or dst.is_file():
+                dst.unlink()
+            elif dst.is_dir():
+                shutil.rmtree(dst)
+            dst.symlink_to(src)
+        print(f"[setup] Linked competition data from {{comp_dir}}", flush=True)
+    else:
+        zips = sorted(input_root.rglob("*.zip")) if input_root.exists() else []
+        if zips:
+            print(f"[setup] Extracting dataset zip {{zips[0]}}...", flush=True)
+            with zipfile.ZipFile(zips[0], "r") as zf:
+                zf.extractall(WORK_DIR / "artifacts")
+            # Re-apply exact clean/overexposed splits on top of zip extraction
+            _extract_code()
+        else:
+            listing = []
+            if input_root.exists():
+                for p in sorted(input_root.rglob("*")):
+                    if len(p.relative_to(input_root).parts) <= 3:
+                        listing.append(str(p))
+                    if len(listing) >= 60:
+                        break
+            print("[setup] /kaggle/input listing (depth<=3):", listing, flush=True)
+            raise FileNotFoundError(f"Could not locate competition data or zip for {{COMPETITION}} under /kaggle/input")
+
     assert (ds_dir / "train" / "train_04327.png").exists()
     assert (ds_dir / "test" / "test_14735.png").exists()
     assert (ds_dir / "clean_folds.csv").is_file()
     assert (ds_dir / "overexposed_folds.csv").is_file()
-    print(f"[setup] Linked competition data from {{comp_dir}}", flush=True)
 
 
 def _ensure_deps() -> None:
@@ -237,6 +245,8 @@ def _pump(tag: str, proc: subprocess.Popen[str]) -> None:
 
 def main() -> None:
     t0 = time.perf_counter()
+    if WORK_DIR.exists():
+        shutil.rmtree(WORK_DIR, ignore_errors=True)
     HF_CACHE_DIR.mkdir(parents=True, exist_ok=True)
     _extract_code()
     _link_dataset()
@@ -338,9 +348,89 @@ if __name__ == "__main__":
 '''
 
 
+def _parse_kernel_status(text: str) -> str:
+    upper = text.upper()
+    for state in ("COMPLETE", "ERROR", "CANCEL_ACKNOWLEDGED", "CANCEL_REQUESTED", "RUNNING", "QUEUED"):
+        if state in upper:
+            return state
+    return "UNKNOWN"
+
+
+def _run_kaggle(args: list[str], timeout: int = 180) -> subprocess.CompletedProcess[str]:
+    return subprocess.run(
+        ["kaggle", *args],
+        text=True,
+        capture_output=True,
+        check=False,
+        timeout=timeout,
+    )
+
+
+def _is_concurrency_refusal(text: str) -> bool:
+    low = text.lower()
+    markers = ("maximum", "concurrent", "limit", "active", "already running", "quota")
+    return any(m in low for m in markers)
+
+
+def ensure_kaggle_dataset(
+    username: str = DEFAULT_KAGGLE_USER,
+    dataset_slug: str = DEFAULT_DATASET_SLUG,
+    log_path: Path | None = None,
+) -> str:
+    """Create a private Kaggle Dataset from ``artifacts/dataset.zip`` if not already ready."""
+    ref = f"{username}/{dataset_slug}"
+    st = _run_kaggle(["datasets", "status", ref], timeout=60)
+    st_text = ((st.stdout or "") + "\n" + (st.stderr or "")).strip()
+    if st.returncode == 0 and "ready" in st_text.lower():
+        if log_path:
+            _log(f"Kaggle dataset {ref} already ready.", log_path)
+        return ref
+
+    zip_path = REPO_ROOT / "artifacts" / "dataset.zip"
+    if not zip_path.exists():
+        raise FileNotFoundError(f"Missing {zip_path}; cannot create Kaggle dataset {ref}.")
+
+    if "pending" not in st_text.lower():
+        if log_path:
+            _log(
+                f"Creating private Kaggle dataset {ref} from {zip_path} ({zip_path.stat().st_size / 1e9:.2f} GB)...",
+                log_path,
+            )
+        with tempfile.TemporaryDirectory(prefix="kg_ds_") as tmp:
+            stage = Path(tmp)
+            meta = {"title": dataset_slug, "id": ref, "licenses": [{"name": "other"}]}
+            (stage / "dataset-metadata.json").write_text(json.dumps(meta, indent=2) + "\n", encoding="utf-8")
+            (stage / "dataset.zip").symlink_to(zip_path)
+            res = _run_kaggle(["datasets", "create", "-p", str(stage)], timeout=1200)
+            combined = ((res.stdout or "") + "\n" + (res.stderr or "")).strip()
+            if log_path:
+                _log(f"kaggle datasets create: {combined}", log_path)
+            if res.returncode != 0 and "already exists" not in combined.lower() and "409" not in combined:
+                raise RuntimeError(f"kaggle datasets create failed for {ref}:\n{combined}")
+
+    t0 = time.perf_counter()
+    last_logged = ""
+    while time.perf_counter() - t0 < 900:
+        cur = _run_kaggle(["datasets", "status", ref], timeout=60)
+        cur_text = ((cur.stdout or "") + "\n" + (cur.stderr or "")).strip()
+        low = cur_text.lower()
+        if cur_text != last_logged:
+            last_logged = cur_text
+            if log_path:
+                _log(f"Dataset {ref} status: {cur_text}", log_path)
+        if cur.returncode == 0 and "ready" in low:
+            return ref
+        if "error" in low:
+            raise RuntimeError(f"Kaggle dataset {ref} processing failed: {cur_text}")
+        time.sleep(15)
+
+    raise TimeoutError(f"Timed out waiting for Kaggle dataset {ref} to become ready (last: {last_logged})")
+
+
 def stage_kaggle_kernel(
     backbone_key: str,
     stage_root: Path,
+    dataset_ref: str = f"{DEFAULT_KAGGLE_USER}/{DEFAULT_DATASET_SLUG}",
     username: str = DEFAULT_KAGGLE_USER,
     competition: str = DEFAULT_COMPETITION,
     infer_batch_size: int = 64,
@@ -376,36 +466,12 @@ def stage_kaggle_kernel(
         "enable_gpu": True,
         "enable_tpu": False,
         "enable_internet": True,
-        "dataset_sources": [],
-        "competition_sources": [competition],
+        "dataset_sources": [dataset_ref],
+        "competition_sources": [],
         "kernel_sources": [],
     }
     (kdir / "kernel-metadata.json").write_text(json.dumps(meta, indent=2) + "\n", encoding="utf-8")
     return kdir, slug
-
-
-def _parse_kernel_status(text: str) -> str:
-    upper = text.upper()
-    for state in ("COMPLETE", "ERROR", "CANCEL_ACKNOWLEDGED", "CANCEL_REQUESTED", "RUNNING", "QUEUED"):
-        if state in upper:
-            return state
-    return "UNKNOWN"
-
-
-def _run_kaggle(args: list[str], timeout: int = 180) -> subprocess.CompletedProcess[str]:
-    return subprocess.run(
-        ["kaggle", *args],
-        text=True,
-        capture_output=True,
-        check=False,
-        timeout=timeout,
-    )
-
-
-def _is_concurrency_refusal(text: str) -> bool:
-    low = text.lower()
-    markers = ("maximum", "concurrent", "limit", "active", "already running", "quota")
-    return any(m in low for m in markers)
 
 
 def run_kaggle_backbones(
@@ -413,6 +479,7 @@ def run_kaggle_backbones(
     accelerator: str = DEFAULT_ACCELERATOR,
     username: str = DEFAULT_KAGGLE_USER,
     competition: str = DEFAULT_COMPETITION,
+    dataset_slug: str = DEFAULT_DATASET_SLUG,
     infer_batch_size: int = 64,
     num_workers: int = 2,
     poll_interval: int = 60,
@@ -439,18 +506,21 @@ def run_kaggle_backbones(
         _log("All requested Kaggle backbones already complete locally.", log_path)
         return {}
 
+    dataset_ref = ensure_kaggle_dataset(username=username, dataset_slug=dataset_slug, log_path=log_path)
+
     staged: dict[str, tuple[Path, str]] = {}
     for bkey in pending:
         kdir, slug = stage_kaggle_kernel(
             backbone_key=bkey,
             stage_root=stage_root,
+            dataset_ref=dataset_ref,
             username=username,
             competition=competition,
             infer_batch_size=infer_batch_size,
             num_workers=num_workers,
         )
         staged[bkey] = (kdir, slug)
-        _log(f"Staged {bkey} -> {slug} ({(kdir / 'main.py').stat().st_size / 1e3:.1f} KB)", log_path)
+        _log(f"Staged {bkey} -> {slug} ({(kdir / 'main.py').stat().st_size / 1e3:.1f} KB, ds={dataset_ref})", log_path)
 
     active: dict[str, str] = {}
     deferred: list[str] = []
@@ -556,6 +626,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--accelerator", default=DEFAULT_ACCELERATOR)
     parser.add_argument("--username", default=DEFAULT_KAGGLE_USER)
     parser.add_argument("--competition", default=DEFAULT_COMPETITION)
+    parser.add_argument("--dataset-slug", default=DEFAULT_DATASET_SLUG)
     parser.add_argument("--infer-batch-size", type=int, default=64)
     parser.add_argument("--num-workers", type=int, default=2)
     parser.add_argument("--poll-interval", type=int, default=60)
@@ -572,6 +643,7 @@ def main() -> None:
         accelerator=args.accelerator,
         username=args.username,
         competition=args.competition,
+        dataset_slug=args.dataset_slug,
         infer_batch_size=args.infer_batch_size,
         num_workers=args.num_workers,
         poll_interval=args.poll_interval,
