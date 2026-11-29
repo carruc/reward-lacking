@@ -117,22 +117,24 @@ def _session_exists(session: str) -> bool:
 
 
 def provision_session(session: str, preferred_gpu: str, log_path: Path) -> str:
-    """Reuse an active session or provision across fast/fallback GPUs (A100 -> H100 -> G4 -> L4)."""
+    """Reuse an active session or provision across fast/fallback GPUs (A100 -> G4 -> L4)."""
     if _session_exists(session):
         _log(f"Reusing existing Colab session '{session}'", log_path)
         return session
 
     pref = preferred_gpu.upper()
-    if pref in ("L4", "T4", "G4", "H100"):
-        order = [pref] if pref == "L4" else [pref, "L4"]
+    if pref == "L4":
+        order = ["L4"]
+    elif pref in ("T4", "G4"):
+        order = list(dict.fromkeys([pref, "L4"]))
     else:
-        order = [pref, "H100", "G4", "L4"]
+        order = list(dict.fromkeys([pref, "G4", "L4"]))
 
     last_err = ""
     for gpu in order:
         desc = f"{gpu} fallback" if gpu != order[0] else gpu
         _log(f"Provisioning Colab session '{session}' ({desc})...", log_path)
-        res = _run_cmd(["colab", "new", "-s", session, "--gpu", gpu], check=False, timeout=90)
+        res = _run_cmd(["colab", "new", "-s", session, "--gpu", gpu], check=False, timeout=240)
         if res.returncode == 0:
             _log(f"Provisioned '{session}' ({desc}) successfully.", log_path)
             return session
