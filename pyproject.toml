@@ -34,6 +34,10 @@ build-clusters = "data.gallery.build_clusters:main"
 eval-overlap = "eval.embedding_overlap:main"
 run-overnight = "model.overnight.run_pipeline:main"
 run-fullres-colab = "model.overnight.colab_driver:main"
+build-diagnostics = "diagnostics.index:main"
+probe-checkpoint = "diagnostics.probe:main"
+serve-diagnostics = "diagnostics.serve:main"
+export-diagnostic-figures = "diagnostics.plots:main"
 
 [[tool.uv.index]]
 name = "pytorch-cu128"
@@ -50,7 +54,7 @@ build-backend = "uv_build"
 
 [tool.uv.build-backend]
 module-root = ""
-module-name = ["data", "eval", "model"]
+module-name = ["data", "diagnostics", "eval", "model"]
 
 [dependency-groups]
 dev = [

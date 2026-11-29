@@ -51,6 +51,7 @@ class TrainConfig:
     train_dir: Path = DEFAULT_TRAIN_DIR
     out_dir: Path = DEFAULT_OUT_DIR
     ckpt_dir: Path = DEFAULT_CKPT_DIR
+    enable_internal_diagnostics: bool = False
 
     @property
     def pretrained(self) -> bool:
@@ -265,89 +266,136 @@ def train_single_run(
         flush=True,
     )
 
-    for epoch in range(1, epochs + 1):
-        ep_t0 = time.perf_counter()
-        model.train()
-        train_loss_sum = 0.0
-        train_n = 0
+    diag_monitor = None
+    diag_dist_fn = None
+    diag_cal_fn = None
+    y_val_np = folds_df["label"].to_numpy(dtype=np.int64)[val_idx]
+    if config.enable_internal_diagnostics:
+        from diagnostics.external import compute_calibration_metrics, compute_distribution_stats
+        from diagnostics.internal import InternalDiagnosticsMonitor
 
-        for x, y in train_loader:
-            x = x.to(device, non_blocking=True)
-            y = y.to(device, non_blocking=True)
-            optimizer.zero_grad(set_to_none=True)
+        diag_monitor = InternalDiagnosticsMonitor(
+            model=model,
+            out_path=run_dir / "diagnostics.jsonl",
+            track_update_ratio=True,
+        )
+        diag_dist_fn = compute_distribution_stats
+        diag_cal_fn = compute_calibration_metrics
 
-            apply_mixup = use_mixup and (rng.random() < 0.5)
-            if apply_mixup:
-                lam = float(rng.beta(0.3, 0.3))
-                perm = torch.randperm(x.size(0), device=device)
-                x_in = lam * x + (1.0 - lam) * x[perm]
-                y_b = y[perm]
-            else:
-                x_in = x
-                y_b = y
+    try:
+        for epoch in range(1, epochs + 1):
+            ep_t0 = time.perf_counter()
+            model.train()
+            train_loss_sum = 0.0
+            train_n = 0
+            if diag_monitor is not None:
+                diag_monitor.begin_epoch(epoch, stage=1)
 
-            with torch.amp.autocast(device_type=device.type, dtype=torch.bfloat16, enabled=use_amp):
-                logits = model(x_in)
+            for b_idx, (x, y) in enumerate(train_loader):
+                x = x.to(device, non_blocking=True)
+                y = y.to(device, non_blocking=True)
+                optimizer.zero_grad(set_to_none=True)
+
+                apply_mixup = use_mixup and (rng.random() < 0.5)
                 if apply_mixup:
-                    loss = lam * F.cross_entropy(logits, y) + (1.0 - lam) * F.cross_entropy(logits, y_b)
+                    lam = float(rng.beta(0.3, 0.3))
+                    perm = torch.randperm(x.size(0), device=device)
+                    x_in = lam * x + (1.0 - lam) * x[perm]
+                    y_b = y[perm]
                 else:
-                    loss = F.cross_entropy(logits, y)
+                    x_in = x
+                    y_b = y
 
-            if not torch.isfinite(loss):
-                raise RuntimeError(f"Non-finite training loss at epoch {epoch} for {config.run_id}: {loss.item()}")
+                with torch.amp.autocast(device_type=device.type, dtype=torch.bfloat16, enabled=use_amp):
+                    logits = model(x_in)
+                    if apply_mixup:
+                        loss = lam * F.cross_entropy(logits, y) + (1.0 - lam) * F.cross_entropy(logits, y_b)
+                    else:
+                        loss = F.cross_entropy(logits, y)
 
-            loss.backward()
-            torch.nn.utils.clip_grad_norm_(model.parameters(), max_norm=1.0)
-            optimizer.step()
+                if not torch.isfinite(loss):
+                    raise RuntimeError(f"Non-finite training loss at epoch {epoch} for {config.run_id}: {loss.item()}")
 
-            bs = x.size(0)
-            train_loss_sum += float(loss.item()) * bs
-            train_n += bs
+                loss.backward()
+                if diag_monitor is not None:
+                    grad_norm = float(torch.nn.utils.clip_grad_norm_(model.parameters(), max_norm=1.0))
+                    diag_monitor.record_backward_step(
+                        grad_norm_pre_clip=grad_norm,
+                        clip_max_norm=1.0,
+                        capture_layer_grads=(b_idx == 0),
+                    )
+                else:
+                    torch.nn.utils.clip_grad_norm_(model.parameters(), max_norm=1.0)
+                optimizer.step()
 
-        scheduler.step()
-        train_loss = train_loss_sum / max(1, train_n)
+                bs = x.size(0)
+                train_loss_sum += float(loss.item()) * bs
+                train_n += bs
 
-        val_loss, val_metrics, _ = _evaluate(model, val_loader, device=device, use_amp=use_amp)
-        val_wf1 = float(val_metrics["weighted_f1"])
-        val_mf1 = float(val_metrics["macro_f1"])
-        val_acc = float(val_metrics["accuracy"])
+            scheduler.step()
+            train_loss = train_loss_sum / max(1, train_n)
 
-        improved = (best_f1 < 0.0) or (val_wf1 > best_f1 + 1e-4)
-        if improved:
-            best_f1 = val_wf1
-            best_epoch = epoch
-            no_improve = 0
-            tmp_ckpt = ckpt_path.with_suffix(".pt.tmp")
-            torch.save(model.state_dict(), tmp_ckpt)
-            tmp_ckpt.replace(ckpt_path)
-        else:
-            no_improve += 1
+            val_loss, val_metrics, ep_val_probs = _evaluate(model, val_loader, device=device, use_amp=use_amp)
+            val_wf1 = float(val_metrics["weighted_f1"])
+            val_mf1 = float(val_metrics["macro_f1"])
+            val_acc = float(val_metrics["accuracy"])
 
-        ep_sec = time.perf_counter() - ep_t0
-        lr_backbone = float(optimizer.param_groups[0]["lr"])
-        history_rows.append(
-            {
-                "epoch": epoch,
-                "train_loss": round(train_loss, 6),
-                "val_loss": round(val_loss, 6),
-                "val_weighted_f1": val_wf1,
-                "val_macro_f1": val_mf1,
-                "val_acc": val_acc,
-                "lr_backbone": lr_backbone,
-                "epoch_sec": round(ep_sec, 2),
-                "improved": improved,
-            }
-        )
-        print(
-            f"  ep {epoch:02d}/{epochs:02d} | tr_loss={train_loss:.4f} val_loss={val_loss:.4f} "
-            f"wf1={val_wf1:.4f} mf1={val_mf1:.4f} acc={val_acc:.4f} "
-            f"({ep_sec:.1f}s){' *' if improved else ''}",
-            flush=True,
-        )
+            improved = (best_f1 < 0.0) or (val_wf1 > best_f1 + 1e-4)
+            if improved:
+                best_f1 = val_wf1
+                best_epoch = epoch
+                no_improve = 0
+                tmp_ckpt = ckpt_path.with_suffix(".pt.tmp")
+                torch.save(model.state_dict(), tmp_ckpt)
+                tmp_ckpt.replace(ckpt_path)
+            else:
+                no_improve += 1
 
-        if no_improve >= patience:
-            print(f"[{config.run_id}] early stopping at epoch {epoch} (best epoch {best_epoch})", flush=True)
-            break
+            ep_sec = time.perf_counter() - ep_t0
+            lr_backbone = float(optimizer.param_groups[0]["lr"])
+            history_rows.append(
+                {
+                    "epoch": epoch,
+                    "train_loss": round(train_loss, 6),
+                    "val_loss": round(val_loss, 6),
+                    "val_weighted_f1": val_wf1,
+                    "val_macro_f1": val_mf1,
+                    "val_acc": val_acc,
+                    "lr_backbone": lr_backbone,
+                    "epoch_sec": round(ep_sec, 2),
+                    "improved": improved,
+                }
+            )
+            if diag_monitor is not None and diag_dist_fn is not None and diag_cal_fn is not None:
+                v_dist = diag_dist_fn(ep_val_probs)
+                v_cal = diag_cal_fn(ep_val_probs, y_val_np)
+                diag_monitor.end_epoch(
+                    epoch=epoch,
+                    stage=1,
+                    optimizer=optimizer,
+                    train_loss=train_loss,
+                    val_summary={
+                        "clean_val_loss": round(val_loss, 6),
+                        "clean_val_wf1": val_wf1,
+                        "clean_val_acc": val_acc,
+                        "clean_mean_conf": v_dist["confidence"]["mean"],
+                        "clean_mean_entropy": v_dist["entropy"]["mean"],
+                        "clean_ece": v_cal["ece"],
+                    },
+                )
+            print(
+                f"  ep {epoch:02d}/{epochs:02d} | tr_loss={train_loss:.4f} val_loss={val_loss:.4f} "
+                f"wf1={val_wf1:.4f} mf1={val_mf1:.4f} acc={val_acc:.4f} "
+                f"({ep_sec:.1f}s){' *' if improved else ''}",
+                flush=True,
+            )
+
+            if no_improve >= patience:
+                print(f"[{config.run_id}] early stopping at epoch {epoch} (best epoch {best_epoch})", flush=True)
+                break
+    finally:
+        if diag_monitor is not None:
+            diag_monitor.detach()
 
     train_time_sec = time.perf_counter() - t0
 
@@ -426,6 +474,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--train-dir", type=Path, default=DEFAULT_TRAIN_DIR)
     parser.add_argument("--out-dir", type=Path, default=DEFAULT_OUT_DIR)
     parser.add_argument("--ckpt-dir", type=Path, default=DEFAULT_CKPT_DIR)
+    parser.add_argument("--diagnostics", action="store_true", help="Log live internal telemetry to diagnostics.jsonl")
     return parser.parse_args(argv)
 
 
@@ -444,6 +493,7 @@ def main() -> None:
         train_dir=args.train_dir,
         out_dir=args.out_dir,
         ckpt_dir=args.ckpt_dir,
+        enable_internal_diagnostics=args.diagnostics,
     )
     train_single_run(cfg)
 

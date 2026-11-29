@@ -76,6 +76,8 @@ class OvernightTrainConfig:
     num_workers: int = 6
     out_root: Path = OUT_ROOT
     ckpt_root: Path = CKPT_ROOT
+    enable_internal_diagnostics: bool = False
+    diag_track_update_ratio: bool = True
 
     @property
     def run_dir(self) -> Path:
@@ -120,13 +122,15 @@ def _evaluate_loader(
     device: torch.device,
     use_amp: bool,
     channels_last: bool,
-) -> tuple[float, dict]:
+    return_probs: bool = False,
+) -> tuple[float, dict] | tuple[float, dict, np.ndarray, np.ndarray]:
     model.eval()
     amp_dtype = select_amp_dtype(device)
     total_loss = 0.0
     total_n = 0
     targets: list[np.ndarray] = []
     preds: list[np.ndarray] = []
+    probs_list: list[np.ndarray] = []
 
     for x, y, _w in loader:
         x = x.to(device, non_blocking=True)
@@ -141,11 +145,16 @@ def _evaluate_loader(
         total_n += bs
         targets.append(y.cpu().numpy())
         preds.append(logits.argmax(dim=1).cpu().numpy())
+        if return_probs:
+            probs_list.append(torch.softmax(logits, dim=1).cpu().numpy())
 
     y_true = np.concatenate(targets, axis=0)
     y_pred = np.concatenate(preds, axis=0)
     metrics = compute_classification_metrics(y_true, y_pred, num_classes=NUM_CLASSES)
-    return total_loss / max(1, total_n), metrics
+    mean_loss = total_loss / max(1, total_n)
+    if return_probs:
+        return mean_loss, metrics, y_true, np.concatenate(probs_list, axis=0)
+    return mean_loss, metrics
 
 
 def _compute_train_loss(
@@ -185,6 +194,7 @@ def _run_train_epoch(
     rng: np.random.Generator,
     teacher_logits_table: torch.Tensor | None = None,
     scaler: torch.amp.GradScaler | None = None,
+    diag_monitor=None,
 ) -> float:
     model.train()
     amp_dtype = select_amp_dtype(device)
@@ -196,6 +206,7 @@ def _run_train_epoch(
     loss_sum = 0.0
     sample_n = 0
     window = 1
+    opt_step = 0
     is_kd = cfg.loss_type == "kd"
 
     for b_idx, batch in enumerate(loader):
@@ -245,12 +256,29 @@ def _run_train_epoch(
         if (b_idx + 1) % grad_accum == 0 or (b_idx + 1) == n_batches:
             if scaler is not None:
                 scaler.unscale_(optimizer)
-                torch.nn.utils.clip_grad_norm_(trainable_params, max_norm=1.0)
+                if diag_monitor is not None:
+                    grad_norm = float(torch.nn.utils.clip_grad_norm_(trainable_params, max_norm=1.0))
+                    diag_monitor.record_backward_step(
+                        grad_norm_pre_clip=grad_norm,
+                        clip_max_norm=1.0,
+                        capture_layer_grads=(opt_step == 0),
+                    )
+                else:
+                    torch.nn.utils.clip_grad_norm_(trainable_params, max_norm=1.0)
                 scaler.step(optimizer)
                 scaler.update()
             else:
-                torch.nn.utils.clip_grad_norm_(trainable_params, max_norm=1.0)
+                if diag_monitor is not None:
+                    grad_norm = float(torch.nn.utils.clip_grad_norm_(trainable_params, max_norm=1.0))
+                    diag_monitor.record_backward_step(
+                        grad_norm_pre_clip=grad_norm,
+                        clip_max_norm=1.0,
+                        capture_layer_grads=(opt_step == 0),
+                    )
+                else:
+                    torch.nn.utils.clip_grad_norm_(trainable_params, max_norm=1.0)
                 optimizer.step()
+            opt_step += 1
 
     return loss_sum / max(1, sample_n)
 
@@ -516,6 +544,21 @@ def _train_overnight_fold_once(
         flush=True,
     )
 
+    diag_monitor = None
+    diag_dist_fn = None
+    diag_cal_fn = None
+    if cfg.enable_internal_diagnostics:
+        from diagnostics.external import compute_calibration_metrics, compute_distribution_stats
+        from diagnostics.internal import InternalDiagnosticsMonitor
+
+        diag_monitor = InternalDiagnosticsMonitor(
+            model=model,
+            out_path=run_dir / "diagnostics.jsonl",
+            track_update_ratio=cfg.diag_track_update_ratio,
+        )
+        diag_dist_fn = compute_distribution_stats
+        diag_cal_fn = compute_calibration_metrics
+
     def _run_epoch_and_eval(
         global_epoch: int,
         stage: int,
@@ -526,6 +569,8 @@ def _train_overnight_fold_once(
         ep_t0 = time.perf_counter()
         max_lr = max(float(pg["lr"]) for pg in optimizer.param_groups)
         min_lr = min(float(pg["lr"]) for pg in optimizer.param_groups)
+        if diag_monitor is not None:
+            diag_monitor.begin_epoch(global_epoch, stage=stage)
         tr_loss = _run_train_epoch(
             model=model,
             loader=train_loader,
@@ -538,11 +583,20 @@ def _train_overnight_fold_once(
             rng=rng,
             teacher_logits_table=teacher_logits_table,
             scaler=scaler,
+            diag_monitor=diag_monitor,
         )
         scheduler.step()
 
-        clean_loss, clean_m = _evaluate_loader(model, clean_val_loader, device, use_amp, spec.channels_last)
-        ov_loss, ov_m = _evaluate_loader(model, ov_val_loader, device, use_amp, spec.channels_last)
+        if diag_monitor is not None:
+            clean_loss, clean_m, clean_y_np, clean_probs_np = _evaluate_loader(
+                model, clean_val_loader, device, use_amp, spec.channels_last, return_probs=True
+            )
+            ov_loss, ov_m, ov_y_np, ov_probs_np = _evaluate_loader(
+                model, ov_val_loader, device, use_amp, spec.channels_last, return_probs=True
+            )
+        else:
+            clean_loss, clean_m = _evaluate_loader(model, clean_val_loader, device, use_amp, spec.channels_last)
+            ov_loss, ov_m = _evaluate_loader(model, ov_val_loader, device, use_amp, spec.channels_last)
 
         clean_wf1 = float(clean_m["weighted_f1"])
         clean_acc = float(clean_m["accuracy"])
@@ -580,6 +634,29 @@ def _train_overnight_fold_once(
                 "improved": improved,
             }
         )
+        if diag_monitor is not None and diag_dist_fn is not None and diag_cal_fn is not None:
+            c_dist = diag_dist_fn(clean_probs_np)
+            c_cal = diag_cal_fn(clean_probs_np, clean_y_np)
+            o_dist = diag_dist_fn(ov_probs_np)
+            diag_monitor.end_epoch(
+                epoch=global_epoch,
+                stage=stage,
+                optimizer=optimizer,
+                train_loss=tr_loss,
+                val_summary={
+                    "clean_val_loss": round(clean_loss, 6),
+                    "clean_val_wf1": clean_wf1,
+                    "clean_val_acc": clean_acc,
+                    "clean_mean_conf": c_dist["confidence"]["mean"],
+                    "clean_mean_entropy": c_dist["entropy"]["mean"],
+                    "clean_ece": c_cal["ece"],
+                    "ov_val_loss": round(ov_loss, 6),
+                    "ov_val_wf1": ov_wf1,
+                    "ov_val_acc": ov_acc,
+                    "ov_mean_conf": o_dist["confidence"]["mean"],
+                    "ov_mean_entropy": o_dist["entropy"]["mean"],
+                },
+            )
         print(
             f"  ep {global_epoch:02d}/{total_epochs:02d} [s{stage}] | tr_loss={tr_loss:.4f} | "
             f"clean_wf1={clean_wf1:.4f} clean_acc={clean_acc:.4f} | "
@@ -588,40 +665,44 @@ def _train_overnight_fold_once(
         )
         return stage == 2 and no_improve >= patience
 
-    # Stage 1: Frozen-backbone head warmup
-    if s1_epochs > 0:
-        s1_groups = freeze_backbone_for_stage1(model, cfg.backbone_key)
-        opt1 = torch.optim.AdamW(s1_groups, fused=use_fused)
-        sched1 = torch.optim.lr_scheduler.CosineAnnealingLR(
-            opt1, T_max=max(1, s1_epochs), eta_min=spec.stage1_lr * 0.2
-        )
-        for ep in range(1, s1_epochs + 1):
-            _run_epoch_and_eval(ep, stage=1, optimizer=opt1, scheduler=sched1)
-        del opt1, sched1
+    try:
+        # Stage 1: Frozen-backbone head warmup
+        if s1_epochs > 0:
+            s1_groups = freeze_backbone_for_stage1(model, cfg.backbone_key)
+            opt1 = torch.optim.AdamW(s1_groups, fused=use_fused)
+            sched1 = torch.optim.lr_scheduler.CosineAnnealingLR(
+                opt1, T_max=max(1, s1_epochs), eta_min=spec.stage1_lr * 0.2
+            )
+            for ep in range(1, s1_epochs + 1):
+                _run_epoch_and_eval(ep, stage=1, optimizer=opt1, scheduler=sched1)
+            del opt1, sched1
 
-    # Stage 2: Unfreeze all with LLRD + warmup + cosine annealing
-    no_improve = 0
-    if s2_epochs > 0:
-        unfreeze_all(model)
-        s2_groups = build_llrd_param_groups(
-            model=model,
-            key=cfg.backbone_key,
-            base_lr=spec.base_lr,
-            llrd=spec.llrd,
-            weight_decay=spec.weight_decay,
-            head_lr_mult=2.0,
-        )
-        opt2 = torch.optim.AdamW(s2_groups, fused=use_fused)
-        sched2 = _build_stage2_scheduler(opt2, epochs=s2_epochs, warmup_epochs=s2_warmup)
-        for ep in range(s1_epochs + 1, total_epochs + 1):
-            should_stop = _run_epoch_and_eval(ep, stage=2, optimizer=opt2, scheduler=sched2)
-            if should_stop:
-                print(
-                    f"[{cfg.experiment_name} | fold {cfg.fold}] early stop at ep {ep} (best ep {best_epoch})",
-                    flush=True,
-                )
-                break
-        del opt2, sched2
+        # Stage 2: Unfreeze all with LLRD + warmup + cosine annealing
+        no_improve = 0
+        if s2_epochs > 0:
+            unfreeze_all(model)
+            s2_groups = build_llrd_param_groups(
+                model=model,
+                key=cfg.backbone_key,
+                base_lr=spec.base_lr,
+                llrd=spec.llrd,
+                weight_decay=spec.weight_decay,
+                head_lr_mult=2.0,
+            )
+            opt2 = torch.optim.AdamW(s2_groups, fused=use_fused)
+            sched2 = _build_stage2_scheduler(opt2, epochs=s2_epochs, warmup_epochs=s2_warmup)
+            for ep in range(s1_epochs + 1, total_epochs + 1):
+                should_stop = _run_epoch_and_eval(ep, stage=2, optimizer=opt2, scheduler=sched2)
+                if should_stop:
+                    print(
+                        f"[{cfg.experiment_name} | fold {cfg.fold}] early stop at ep {ep} (best ep {best_epoch})",
+                        flush=True,
+                    )
+                    break
+            del opt2, sched2
+    finally:
+        if diag_monitor is not None:
+            diag_monitor.detach()
 
     train_time_sec = time.perf_counter() - t0
     peak_vram_mb = torch.cuda.max_memory_allocated(device) / (1024**2) if use_amp else 0.0
