@@ -23,6 +23,7 @@ dependencies = [
 
 [project.scripts]
 download-dataset = "data.download:main"
+detect-artifacts = "data.artifacts:main"
 build-gallery = "data.gallery.build_manifest:main"
 serve-gallery = "data.gallery.serve:main"
 apply-annotations = "data.gallery.apply_annotations:main"
