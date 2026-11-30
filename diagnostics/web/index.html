@@ -1,0 +1,485 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>SPAGHETTI-1 — DL Empirics & Diagnostics</title>
+<link rel="stylesheet" href="styles.css?v=1">
+</head>
+<body>
+<header>
+  <div class="hdr-top">
+    <div class="brand">
+      <h1>DL Empirics &amp; Diagnostics <span>SPAGHETTI-1 / Galaxy10</span></h1>
+      <span id="gpu-pill" class="pill muted">checking server...</span>
+    </div>
+    <div class="hdr-actions">
+      <button id="btn-refresh" class="btn small" type="button">Refresh Catalog</button>
+    </div>
+  </div>
+  <nav class="tabs" role="tablist">
+    <button class="tab on" data-tab="overview" type="button">Overview &amp; LB</button>
+    <button class="tab" data-tab="curves" type="button">Training Curves</button>
+    <button class="tab" data-tab="external" type="button">External Diagnostics</button>
+    <button class="tab" data-tab="test" type="button">Public Test &amp; Shift</button>
+    <button class="tab" data-tab="internal" type="button">Internal Mechanics</button>
+    <button class="tab" data-tab="guide" type="button">DL Empirics Guide</button>
+  </nav>
+</header>
+
+<main>
+  <div id="boot-banner" class="banner hidden"></div>
+
+  <!-- TAB 1: OVERVIEW & LEADERBOARD -->
+  <section id="tab-overview" class="panel-view on">
+    <div id="ov-kpis" class="kpi-grid"></div>
+
+    <div class="grid-2">
+      <section class="card">
+        <div class="card-head">
+          <h2>Local CV vs Public Leaderboard Progression</h2>
+          <button id="btn-toggle-lb-form" class="btn small accent" type="button">+ Log Public LB Score</button>
+        </div>
+        <form id="lb-form" class="lb-form hidden">
+          <div class="form-row">
+            <label>Submission Name <input id="lb-name" type="text" required placeholder="e.g. Sub #3 — Full-Res Hedged Ensemble"></label>
+            <label>Public LB WF1 <input id="lb-score" type="number" step="0.0001" min="0" max="1" required placeholder="0.8650"></label>
+            <label>Local CV WF1 <input id="lb-cv" type="number" step="0.0001" min="0" max="1" placeholder="0.8710"></label>
+            <label>CV Scope <input id="lb-scope" type="text" placeholder="5-Fold OOF (3,004)"></label>
+            <label>Commit <input id="lb-commit" type="text" placeholder="abc1234"></label>
+            <label>Date <input id="lb-date" type="date"></label>
+          </div>
+          <div class="form-row">
+            <label class="grow">Notes <input id="lb-notes" type="text" placeholder="Key recipe changes, TTA, or shift handling..."></label>
+            <button class="btn small accent" type="submit">Save Entry</button>
+            <button id="btn-cancel-lb" class="btn small" type="button">Cancel</button>
+          </div>
+          <div id="lb-form-msg" class="form-msg"></div>
+        </form>
+        <div id="chart-lb-scatter" class="chart-box tall"></div>
+      </section>
+
+      <section class="card">
+        <div class="card-head">
+          <h2>Submission Ledger</h2>
+          <span class="hint">CV-LB gap tracks public split shift &amp; overfitting</span>
+        </div>
+        <div class="table-wrap">
+          <table id="lb-table">
+            <thead>
+              <tr>
+                <th>Submission</th>
+                <th>Scope</th>
+                <th class="num">Local CV</th>
+                <th class="num">Public LB</th>
+                <th class="num">Gap</th>
+                <th>Date</th>
+              </tr>
+            </thead>
+            <tbody></tbody>
+          </table>
+        </div>
+      </section>
+    </div>
+
+    <section class="card">
+      <div class="card-head">
+        <h2>All Discovered Runs &amp; Ensembles</h2>
+        <div class="filters">
+          <input id="run-search" type="text" placeholder="Filter by run id / arch...">
+          <select id="filter-suite"><option value="all">All Suites</option></select>
+          <select id="filter-kind">
+            <option value="all">All Kinds</option>
+            <option value="ensemble">Ensembles</option>
+            <option value="overnight_oof">Overnight 5-Fold OOF</option>
+            <option value="overnight_fold">Overnight Folds</option>
+            <option value="stage3_oof">Stage 3 OOF</option>
+            <option value="single_fold">Single-Fold Ablations</option>
+          </select>
+          <select id="filter-arch"><option value="all">All Backbones</option></select>
+          <button id="btn-compare-selected" class="btn small accent" type="button">Plot Selected Curves (0)</button>
+        </div>
+      </div>
+      <div class="table-wrap max-h-lg">
+        <table id="runs-table">
+          <thead>
+            <tr>
+              <th>Cmp</th>
+              <th data-sort="id" class="sortable">Run ID</th>
+              <th data-sort="suite" class="sortable">Suite</th>
+              <th data-sort="arch" class="sortable">Arch</th>
+              <th data-sort="stage" class="sortable">Stage / Recipe</th>
+              <th data-sort="clean_wf1" class="num sortable">Clean WF1</th>
+              <th data-sort="clean_acc" class="num sortable">Clean Acc</th>
+              <th data-sort="ov_raw_wf1" class="num sortable">OV / Shift WF1</th>
+              <th data-sort="epochs_ran" class="num sortable">Epochs</th>
+              <th>Actions</th>
+            </tr>
+          </thead>
+          <tbody></tbody>
+        </table>
+      </div>
+    </section>
+  </section>
+
+  <!-- TAB 2: TRAINING CURVES -->
+  <section id="tab-curves" class="panel-view">
+    <section class="card">
+      <div class="card-head">
+        <h2>Training Dynamics Comparison</h2>
+        <div class="filters">
+          <button class="btn small preset-btn" data-preset="overnight28_f0" type="button">Overnight 281126 (Fold 0)</button>
+          <button class="btn small preset-btn" data-preset="scratch_vs_pt" type="button">Scratch vs Pretrained (ConvNeXt-Tiny)</button>
+          <button class="btn small preset-btn" data-preset="stage3_recipes" type="button">Stage 3 Recipes (EffNetV2-S)</button>
+          <select id="curves-add-select"><option value="">+ Add run to plot...</option></select>
+          <label class="chk"><input id="curves-log-lr" type="checkbox" checked> Log LR</label>
+        </div>
+      </div>
+      <div id="curves-pills" class="pill-list"></div>
+    </section>
+
+    <div class="grid-2">
+      <section class="card">
+        <div class="card-head"><h3>Loss Curves (Val Solid / Train Dashed)</h3></div>
+        <div id="chart-curve-loss" class="chart-box"></div>
+      </section>
+      <section class="card">
+        <div class="card-head"><h3>Validation Weighted F1 (Clean Solid / OV Dotted)</h3></div>
+        <div id="chart-curve-wf1" class="chart-box"></div>
+      </section>
+      <section class="card">
+        <div class="card-head"><h3>Generalization Gap (Val Loss - Train Loss)</h3></div>
+        <div id="chart-curve-gap" class="chart-box"></div>
+      </section>
+      <section class="card">
+        <div class="card-head"><h3>Peak Learning Rate Schedule</h3></div>
+        <div id="chart-curve-lr" class="chart-box"></div>
+      </section>
+    </div>
+
+    <section class="card">
+      <div class="card-head"><h3>Epoch Dynamics Summary</h3></div>
+      <div class="table-wrap">
+        <table id="curves-summary-table">
+          <thead>
+            <tr>
+              <th>Run</th>
+              <th class="num">Epochs</th>
+              <th class="num">Best WF1 Ep</th>
+              <th class="num">Best WF1</th>
+              <th class="num">Min Val Loss Ep</th>
+              <th class="num">Loss-WF1 Lag</th>
+              <th class="num">Final Gen Gap</th>
+              <th class="num">95% Conv Ep</th>
+              <th class="num">Mean Ep Sec</th>
+            </tr>
+          </thead>
+          <tbody></tbody>
+        </table>
+      </div>
+    </section>
+
+    <section id="live-internal-section" class="card hidden">
+      <div class="card-head">
+        <h2>Live Training Internals (<code>diagnostics.jsonl</code>)</h2>
+        <span class="hint">Step gradient norms, update-to-weight ratios, and activation telemetry across epochs</span>
+      </div>
+      <div class="grid-2">
+        <div id="chart-live-gradnorm" class="chart-box"></div>
+        <div id="chart-live-effrank" class="chart-box"></div>
+      </div>
+    </section>
+  </section>
+
+  <!-- TAB 3: EXTERNAL DIAGNOSTICS -->
+  <section id="tab-external" class="panel-view">
+    <section class="card">
+      <div class="card-head">
+        <h2>OOF / Validation External Empirics</h2>
+        <div class="filters">
+          <select id="ext-run-select"></select>
+          <select id="ext-split-select">
+            <option value="clean">Clean Val / OOF</option>
+            <option value="overexposed">Overexposed OOF (Raw)</option>
+          </select>
+          <label class="chk"><input id="ext-cm-norm" type="checkbox" checked> Row-Normalized CM</label>
+        </div>
+      </div>
+      <div id="ext-kpis" class="kpi-grid"></div>
+    </section>
+
+    <div class="grid-2">
+      <section class="card">
+        <div class="card-head">
+          <h3>Confusion Matrix <span class="hint">(click any cell to inspect galaxies)</span></h3>
+        </div>
+        <div id="chart-ext-cm" class="chart-box cm-box"></div>
+      </section>
+      <section class="card">
+        <div class="card-head"><h3>Per-Class F1, Precision &amp; Recall</h3></div>
+        <div id="chart-ext-perclass-f1" class="chart-box cm-box"></div>
+      </section>
+    </div>
+
+    <div class="grid-2">
+      <section class="card">
+        <div class="card-head"><h3>Reliability Diagram (Raw vs Optimal Temp Scaling T*)</h3></div>
+        <div id="chart-ext-reliability" class="chart-box"></div>
+      </section>
+      <section class="card">
+        <div class="card-head"><h3>Selective Prediction Risk-Coverage Curve</h3></div>
+        <div id="chart-ext-riskcov" class="chart-box"></div>
+      </section>
+      <section class="card">
+        <div class="card-head"><h3>Top-1 Confidence: Correct vs Misclassified</h3></div>
+        <div id="chart-ext-conf-cw" class="chart-box"></div>
+      </section>
+      <section class="card">
+        <div class="card-head"><h3>Normalized Entropy: Correct vs Misclassified</h3></div>
+        <div id="chart-ext-ent-cw" class="chart-box"></div>
+      </section>
+    </div>
+
+    <div class="grid-2">
+      <section class="card">
+        <div class="card-head"><h3>Per-Class Calibration, Confidence &amp; Top Confusions</h3></div>
+        <div class="table-wrap">
+          <table id="ext-perclass-table">
+            <thead>
+              <tr>
+                <th>Class</th>
+                <th class="num">Sup</th>
+                <th class="num">Pred</th>
+                <th class="num">Prec</th>
+                <th class="num">Rec</th>
+                <th class="num">F1</th>
+                <th class="num">Mean H</th>
+                <th>Top Confusions</th>
+              </tr>
+            </thead>
+            <tbody></tbody>
+          </table>
+        </div>
+      </section>
+      <section class="card">
+        <div class="card-head"><h3>Photometric Slice Performance (Sky Brightness &amp; Contrast)</h3></div>
+        <div class="table-wrap">
+          <table id="ext-slices-table">
+            <thead>
+              <tr>
+                <th>Slice</th>
+                <th class="num">Count</th>
+                <th class="num">Accuracy</th>
+                <th class="num">WF1</th>
+                <th class="num">Mean Conf</th>
+                <th class="num">Mean H</th>
+              </tr>
+            </thead>
+            <tbody></tbody>
+          </table>
+        </div>
+      </section>
+    </div>
+
+    <section class="card">
+      <div class="card-head">
+        <h3 id="ext-gallery-title">Diagnostic Error Gallery</h3>
+        <div class="filters">
+          <button class="btn small gallery-tab on" data-slice="worst_overconfident_errors" type="button">Overconfident Errors</button>
+          <button class="btn small gallery-tab" data-slice="highest_entropy_samples" type="button">Highest Entropy</button>
+          <button class="btn small gallery-tab" data-slice="near_miss_errors" type="button">Near-Miss Errors</button>
+          <button class="btn small gallery-tab" data-slice="cell" type="button" id="btn-cell-tab">Clicked Cell</button>
+        </div>
+      </div>
+      <div id="ext-gallery" class="thumb-grid"></div>
+    </section>
+  </section>
+
+  <!-- TAB 4: PUBLIC TEST & SHIFT -->
+  <section id="tab-test" class="panel-view">
+    <section class="card">
+      <div class="card-head">
+        <h2>Public Test Predictions (14,736 Images) &amp; Distribution Shift</h2>
+        <div class="filters">
+          <label>Model A <select id="test-a-select"></select></label>
+          <select id="test-va-select">
+            <option value="raw">Raw View</option>
+            <option value="condrestore">Cond-Restored View</option>
+          </select>
+          <label>Model B (Compare) <select id="test-b-select"><option value="">None</option></select></label>
+          <select id="test-vb-select">
+            <option value="raw">Raw View</option>
+            <option value="condrestore">Cond-Restored View</option>
+          </select>
+        </div>
+      </div>
+      <div id="test-kpis" class="kpi-grid"></div>
+    </section>
+
+    <div class="grid-2">
+      <section class="card">
+        <div class="card-head"><h3>Class Share Shift: Clean GT vs Clean OOF vs Public Test</h3></div>
+        <div id="chart-test-shares" class="chart-box"></div>
+      </section>
+      <section class="card">
+        <div class="card-head"><h3>Confidence Shift: Clean OOF vs Public Test vs Overexposed</h3></div>
+        <div id="chart-test-conf" class="chart-box"></div>
+      </section>
+      <section class="card">
+        <div class="card-head"><h3>Normalized Entropy Shift Across Splits</h3></div>
+        <div id="chart-test-ent" class="chart-box"></div>
+      </section>
+      <section class="card">
+        <div class="card-head"><h3>Per-Predicted-Class Public Test Mean Confidence</h3></div>
+        <div id="chart-test-clsconf" class="chart-box"></div>
+      </section>
+    </div>
+
+    <div class="grid-2">
+      <section class="card">
+        <div class="card-head"><h3>Class Shift Breakdown Table</h3></div>
+        <div class="table-wrap">
+          <table id="test-shift-table">
+            <thead>
+              <tr>
+                <th>Class</th>
+                <th class="num">Clean GT %</th>
+                <th class="num">OOF Pred %</th>
+                <th class="num">Test Pred %</th>
+                <th class="num">Soft %</th>
+                <th class="num">Delta vs GT</th>
+                <th class="num">Test Conf</th>
+              </tr>
+            </thead>
+            <tbody></tbody>
+          </table>
+        </div>
+      </section>
+      <section class="card">
+        <div class="card-head"><h3>Model A vs Model B Flip Matrix (Public Test)</h3></div>
+        <div id="chart-test-flip" class="chart-box cm-box"></div>
+      </section>
+    </div>
+
+    <section id="test-disagree-card" class="card hidden">
+      <div class="card-head">
+        <h3>Top Public Test Disagreements (Sorted by L1 Probability Divergence)</h3>
+      </div>
+      <div id="test-disagree-gallery" class="thumb-grid"></div>
+    </section>
+  </section>
+
+  <!-- TAB 5: INTERNAL MECHANICS -->
+  <section id="tab-internal" class="panel-view">
+    <section class="card">
+      <div class="card-head">
+        <h2>Post-Hoc Checkpoint Internal Probe</h2>
+        <div class="filters">
+          <select id="probe-target-select"></select>
+          <select id="probe-device-select">
+            <option value="cpu">cpu (safe w/ busy GPU)</option>
+            <option value="auto">auto (GPU if &ge; 2.5GB free)</option>
+          </select>
+          <label>Per-Class <select id="probe-perclass-select"><option value="1">1 (10 imgs)</option><option value="2" selected>2 (20 imgs)</option></select></label>
+          <label class="chk"><input id="probe-ov-chk" type="checkbox" checked> Compare Overexposed</label>
+          <button id="btn-run-probe" class="btn small accent" type="button">Run Checkpoint Probe</button>
+        </div>
+      </div>
+      <div id="probe-run-status" class="form-msg"></div>
+      <div class="card-subhead">
+        <span>Compare Cached Probes (up to 3):</span>
+        <div id="probe-compare-pills" class="pill-list"></div>
+      </div>
+      <div id="probe-findings" class="findings-list"></div>
+    </section>
+
+    <div class="grid-2">
+      <section class="card">
+        <div class="card-head"><h3>Activations Across Depth (RMS Solid / Dead-Frac Dashed)</h3></div>
+        <div id="chart-int-acts" class="chart-box"></div>
+      </section>
+      <section class="card">
+        <div class="card-head"><h3>Gradient Flow RMS Across Depth (Log Scale)</h3></div>
+        <div id="chart-int-grads" class="chart-box"></div>
+      </section>
+      <section class="card">
+        <div class="card-head"><h3>Parameter Spectral Norm ||W||_2 Across Depth</h3></div>
+        <div id="chart-int-spectral" class="chart-box"></div>
+      </section>
+      <section class="card">
+        <div class="card-head"><h3>Clean &rarr; Overexposed Activation Shift (Sigma)</h3></div>
+        <div id="chart-int-drift" class="chart-box"></div>
+      </section>
+    </div>
+
+    <div class="grid-2">
+      <section class="card">
+        <div class="card-head"><h3>Pre-Logits Singular Value Spectrum &amp; Representation Geometry</h3></div>
+        <div id="int-rep-kpis" class="kpi-grid compact"></div>
+        <div id="chart-int-svd" class="chart-box"></div>
+      </section>
+      <section class="card">
+        <div class="card-head">
+          <h3>Layer Distribution Inspector</h3>
+          <select id="int-layer-select"></select>
+        </div>
+        <div id="chart-int-layer-act-hist" class="chart-box half"></div>
+        <div id="chart-int-layer-wt-hist" class="chart-box half"></div>
+      </section>
+    </div>
+  </section>
+
+  <!-- TAB 6: DL EMPIRICS GUIDE -->
+  <section id="tab-guide" class="panel-view">
+    <div class="grid-2">
+      <section class="card guide-card">
+        <h2>1. Training &amp; Generalization Dynamics</h2>
+        <ul>
+          <li><strong>Train vs Validation Loss Divergence:</strong> Under Cross-Entropy with label smoothing, validation NLL often bottoms out early while accuracy/Weighted F1 keeps rising — models continue sharpening decision boundaries while probabilities become overconfident (rising temperature $T^* > 1$).</li>
+          <li><strong>Generalization Gap ($L_{\text{val}} - L_{\text{train}}$):</strong> Steady negative gap early on indicates strong Mixup/augmentation regularization; rapid positive climb flags memorization of the $N=3{,}004$ clean set.</li>
+          <li><strong>Stage 1 &rarr; Stage 2 LLRD Transition:</strong> Freezing the backbone for 3 epochs aligns the random 10-class linear head first, preventing early large head gradients from corrupting pretrained filters once all layers unfreeze.</li>
+        </ul>
+      </section>
+      <section class="card guide-card">
+        <h2>2. Calibration, Confidence &amp; Shannon Entropy</h2>
+        <ul>
+          <li><strong>ECE &amp; Optimal Temperature $T^*$:</strong> Expected Calibration Error measures $|\text{acc} - \text{conf}|$ across confidence bins. $T^* &gt; 1$ means overconfidence (common after Mixup removal or long cosine decay); $T^* &lt; 1$ means underconfidence (common with heavy label smoothing). Note: temperature scaling improves NLL/ECE/ensemble blending without changing single-model argmax.</li>
+          <li><strong>Entropy &amp; Perplexity ($\exp H$):</strong> For 10 classes, $H \in [0, \ln 10 \approx 2.303]$ nats. Effective classes $\exp(H) \approx 1.2$ denotes a decisive prediction; $\exp(H) \ge 3.5$ highlights morphological ambiguity (especially Class 0 Disturbed vs Class 7 Loose Spiral).</li>
+          <li><strong>Risk-Coverage &amp; AURC:</strong> Quantifies whether confidence reliably separates clean predictions from errors — critical for gating pseudo-labels safely.</li>
+        </ul>
+      </section>
+      <section class="card guide-card">
+        <h2>3. Distribution Shift &amp; Public Test Probing</h2>
+        <ul>
+          <li><strong>TV &amp; Jensen-Shannon Shift:</strong> Tracks how predicted class priors on the 14,736 test frames deviate from Clean OOF ($N=3{,}004$). Sudden spikes in Class 2/3 or drops in Class 0 often indicate photometric/overexposure bias rather than true population change.</li>
+          <li><strong>Overexposed Contrast Drift:</strong> Remember that the 996 overexposed training duplicates originally carried swapped labels! Comparing raw vs contrast-restored predictions measures whether brightness shifts confuse spiral tightness (`5 vs 6`) or smooth roundness (`2 vs 3`).</li>
+        </ul>
+      </section>
+      <section class="card guide-card">
+        <h2>4. Internal Mechanics: Activations, Gradients &amp; Spectra</h2>
+        <ul>
+          <li><strong>Activation RMS &amp; Dead Units:</strong> Healthy networks maintain $O(1)$ activation RMS across depth. High dead-unit fractions ($|a| &lt; 10^{-6}$) indicate collapsed ReLUs; high kurtosis ($&gt;50$) signals extreme outlier channels (famous in DINOv2 register tokens / ViT residual streams).</li>
+          <li><strong>Gradient Flow &amp; Update Ratio ($\|\Delta W\|/\|W\|$):</strong> Comparing early vs late layer gradient RMS catches vanishing signal in scratch models vs pretrained architectures. During training, Karpathy's empirical target for step updates is $\log_{10}(\|\Delta W\|/\|W\|) \approx -3.0$ (scaled gently down by LLRD in early layers).</li>
+          <li><strong>Pre-Logits Effective Rank &amp; Spectral Norm:</strong> Higher effective rank before the linear head means the backbone preserves diverse morphological subspaces instead of collapsing onto a few dominant directions; positive intra-class minus inter-class cosine similarity directly visualizes class separability.</li>
+        </ul>
+      </section>
+    </div>
+  </section>
+</main>
+
+<div id="chart-tooltip" class="tooltip hidden"></div>
+
+<div id="diag-lightbox" class="lightbox hidden">
+  <button id="lb-close" class="lb-close" type="button">&times;</button>
+  <button id="lb-prev" class="lb-nav prev" type="button">&lsaquo;</button>
+  <button id="lb-next" class="lb-nav next" type="button">&rsaquo;</button>
+  <div class="lb-body">
+    <img id="lb-img" alt="Galaxy thumbnail">
+    <div id="lb-details" class="lb-details"></div>
+  </div>
+</div>
+
+<script src="charts.js?v=1"></script>
+<script src="app.js?v=1"></script>
+</body>
+</html>
