@@ -29,9 +29,9 @@ import pandas as pd
 from PIL import Image
 from scipy import ndimage as ndi
 
-from data.audit import DATASET_DIR, SKY_MARGIN
+from data.audit import ARTIFACTS_DIR, DATASET_DIR, SKY_MARGIN
 
-MORPH_DIR = DATASET_DIR.parent / "morphology"
+MORPH_DIR = ARTIFACTS_DIR / "morphology"
 K_SEG = 2.0  # segmentation threshold in sky sigmas
 SEG_SMOOTH = 1.5  # px Gaussian smoothing before thresholding
 N_ANNULI = 8

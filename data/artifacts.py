@@ -38,11 +38,11 @@ import pandas as pd
 import torch
 from PIL import Image
 
-from data.audit import AUDIT_DIR, DATASET_DIR, compute_features, load_aligned, save_aligned
+from data.audit import ARTIFACTS_DIR, AUDIT_DIR, DATASET_DIR, compute_features, load_aligned, save_aligned
 from eval.metrics import compute_classification_metrics
 from model.device import select_device
 
-ANNOTATIONS = DATASET_DIR.parent / "annotations" / "train_extra_labels_2026-11-26.csv"
+ANNOTATIONS = ARTIFACTS_DIR / "annotations" / "train_extra_labels_2026-11-26.csv"
 BLANK_STD = 5.0
 BAND_Z = 8.0
 CAST_Z = 8.0

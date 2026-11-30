@@ -9,6 +9,7 @@ Nothing here uses labels, folds, or thresholds; detection lives in ``data.artifa
 from __future__ import annotations
 
 import hashlib
+import os
 from concurrent.futures import ProcessPoolExecutor
 from pathlib import Path
 
@@ -19,8 +20,10 @@ from PIL import Image
 from data.cleaning import _border_ring_mask, _extract_image_stats
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
-DATASET_DIR = REPO_ROOT / "artifacts" / "dataset"
-AUDIT_DIR = REPO_ROOT / "artifacts" / "audit"
+# Overridable for cloud runs (e.g. a read-only Kaggle input directory); outputs go to REWARD_ARTIFACTS_DIR.
+DATASET_DIR = Path(os.environ.get("REWARD_DATA_DIR", REPO_ROOT / "artifacts" / "dataset"))
+ARTIFACTS_DIR = Path(os.environ.get("REWARD_ARTIFACTS_DIR", REPO_ROOT / "artifacts"))
+AUDIT_DIR = ARTIFACTS_DIR / "audit"
 
 SKY_MARGIN = 16  # same outer-border width as SkyLevelPreprocess / ContrastRestorePreprocess
 BLOCK = 8  # 256 / 8 = 32x32 chroma grid

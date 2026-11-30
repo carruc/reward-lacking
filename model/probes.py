@@ -25,11 +25,11 @@ from sklearn.neural_network import MLPClassifier
 from sklearn.pipeline import Pipeline, make_pipeline
 from sklearn.preprocessing import StandardScaler
 
-from data.audit import DATASET_DIR, load_aligned, save_aligned
+from data.audit import ARTIFACTS_DIR, DATASET_DIR, load_aligned, save_aligned
 from data.morphology import FEATURES, image_morphology
 from eval.metrics import compute_classification_metrics
 
-FUSION_DIR = DATASET_DIR.parent / "fusion"
+FUSION_DIR = ARTIFACTS_DIR / "fusion"
 NUM_CLASSES = 10
 EMBEDDERS = {"convnext": "convnext_tiny.fb_in1k", "resnet": "resnet50.a1_in1k"}
 FAMILIES = {
