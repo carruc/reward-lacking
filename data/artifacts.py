@@ -145,9 +145,13 @@ def near_duplicates(df: pd.DataFrame, ring: np.ndarray, keep: np.ndarray, thr: f
 
 @torch.no_grad()
 def embed(df: pd.DataFrame, model_name: str = EMBED_MODEL, root: Path = DATASET_DIR, out_dir: Path = AUDIT_DIR,
-          batch: int = 64, force: bool = False) -> np.ndarray:
-    """L2-normalised pooled embeddings of a general-purpose timm model at native 256 px, cached by image id."""
-    cache = out_dir / f"embed_{model_name}.npz"
+          batch: int = 64, force: bool = False, transform=None, tag: str = "") -> np.ndarray:
+    """L2-normalised pooled embeddings of a general-purpose timm model at native 256 px, cached by image id.
+
+    ``transform`` maps each HxWx3 uint8 image to an HxWx3 array in [0, 255] (e.g. a blurred or rotated view);
+    ``tag`` distinguishes its cache file.
+    """
+    cache = out_dir / f"embed_{model_name}{tag}.npz"
     if cache.exists() and not force:
         return load_aligned(cache, df["id"])
     import timm
@@ -160,8 +164,9 @@ def embed(df: pd.DataFrame, model_name: str = EMBED_MODEL, root: Path = DATASET_
     feats = []
     paths = [root / s / f"{i}.png" for s, i in zip(df["split"], df["id"], strict=True)]
     for k in range(0, len(paths), batch):
-        arr = np.stack([np.asarray(Image.open(p).convert("RGB")) for p in paths[k : k + batch]])
-        x = torch.from_numpy(arr).to(dev).permute(0, 3, 1, 2).float().div(255)
+        imgs = [np.asarray(Image.open(p).convert("RGB")) for p in paths[k : k + batch]]
+        arr = np.stack([transform(a) for a in imgs] if transform else imgs).astype(np.float32)
+        x = torch.from_numpy(arr).to(dev).permute(0, 3, 1, 2).div(255)
         feats.append(torch.nn.functional.normalize(model((x - mean) / std), dim=1).cpu().numpy())
     out = np.concatenate(feats).astype(np.float32)
     save_aligned(cache, df["id"], out)
