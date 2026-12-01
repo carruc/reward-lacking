@@ -118,6 +118,7 @@ def test_fit_a01_a02_outputs(tiny_world, monkeypatch):
     monkeypatch.setattr(leaderboard, "flagged_ids", lambda: set(df.id[::7]))
     lb = leaderboard.collect(tmp / "runs")
     assert sorted(lb.name) == ["a01", "a02"] and (lb.flagged_n > 0).all() and lb.corr_blur.notna().all()
+    assert lb.f1_9.dtype == float and lb.f1_9.between(0, 1).all()
 
 
 def test_fit_resumes_after_interruption(tiny_world, monkeypatch):

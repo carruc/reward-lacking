@@ -53,7 +53,7 @@ def collect(runs_dir: Path = RUNS_DIR) -> pd.DataFrame:
         rows.append(dict(
             name=m["name"], fold=m["fold"], val_wf1=m["val_wf1"], val_wf1_no_tta=m["val_wf1_no_tta"], macro_f1=m["val_macro_f1"],
             corr_mean=sum(corr.values()) / len(corr) if corr else float("nan"), **{f"corr_{k}": v for k, v in corr.items()},
-            flagged_wf1=fw, flagged_n=len(sub), **{f"f1_{c}": v for c, v in enumerate(m["per_class_f1"])},
+            flagged_wf1=fw, flagged_n=len(sub), **{f"f1_{c}": float(v) for c, v in m["per_class_f1"].items()},
             best_epoch=m["best_epoch"], epochs_ran=m["epochs_ran"], epochs_cfg=cfg["epochs"],
             stopped_early=m["epochs_ran"] < cfg["epochs"],
             loss_gap_at_best=float(best.val_loss - best.train_loss), train_minutes=m["train_minutes"],
