@@ -36,7 +36,8 @@ Single-fold differences below ~0.01 are within noise (600 validation images); de
 ## Backbone priority (S1b order)
 
 Local overnight queue `queues/s1b_local_mps.json`: items 1–4 (b02, b01, b06, b05, b03, b07, b04), one at a time, run with
-`PYTORCH_MPS_HIGH_WATERMARK_RATIO=1.0` so an out-of-memory model fails cleanly instead of swapping. Item 5 (b08, b09) is reserved
+`PYTORCH_MPS_HIGH_WATERMARK_RATIO=1.0 PYTORCH_MPS_LOW_WATERMARK_RATIO=0.9` so an out-of-memory model fails cleanly instead of
+swapping (the low ratio must be set too: its default 1.4 exceeds 1.0 and MPS refuses to start). Item 5 (b08, b09) is reserved
 (DINOv2-L already peaks at 15.2 GB at 252 px, batch 16; 336 px leaves no headroom on 24 GB and runs ≈ 4–5 h/fold) for a cloud GPU (`queues/s1b_cloud_screen.json --only ...`),
 only with approval. S1a runs folds 0–1 because the morphology decision rule needs both.
 
