@@ -1,0 +1,17 @@
+{
+  "name": "b05_dinov2_base_252",
+  "img_size": 252,
+  "epochs": 20,
+  "warmup_epochs": 1.0,
+  "layer_decay": 0.75,
+  "weight_decay": 0.05,
+  "label_smoothing": 0.1,
+  "ema_decay": 0.999,
+  "patience": 6,
+  "aug_profile": "robust",
+  "batch_size": 32,
+  "grad_accum": 1,
+  "drop_path": 0.1,
+  "model": "vit_base_patch14_reg4_dinov2.lvd142m",
+  "lr": 5e-05
+}

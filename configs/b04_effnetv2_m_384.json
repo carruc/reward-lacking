@@ -1,0 +1,17 @@
+{
+  "name": "b04_effnetv2_m_384",
+  "img_size": 384,
+  "epochs": 20,
+  "warmup_epochs": 1.0,
+  "layer_decay": 0.8,
+  "weight_decay": 0.05,
+  "label_smoothing": 0.1,
+  "ema_decay": 0.999,
+  "patience": 6,
+  "aug_profile": "robust",
+  "batch_size": 16,
+  "grad_accum": 2,
+  "drop_path": 0.2,
+  "model": "tf_efficientnetv2_m.in21k_ft_in1k",
+  "lr": 0.0003
+}

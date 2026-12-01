@@ -1,0 +1,18 @@
+{
+  "name": "b07_swinv2_base",
+  "img_size": 256,
+  "epochs": 20,
+  "warmup_epochs": 1.0,
+  "layer_decay": 0.8,
+  "weight_decay": 0.05,
+  "label_smoothing": 0.1,
+  "ema_decay": 0.999,
+  "patience": 6,
+  "aug_profile": "robust",
+  "batch_size": 32,
+  "grad_accum": 1,
+  "drop_path": 0.2,
+  "model": "swinv2_base_window12to16_192to256.ms_in22k_ft_in1k",
+  "lr": 0.0001,
+  "channels_last": false
+}

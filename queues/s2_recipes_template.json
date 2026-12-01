@@ -1,0 +1,59 @@
+[
+  {
+    "config": "configs/b01_convnext_base.json",
+    "folds": [
+      0,
+      1
+    ],
+    "set": {
+      "name": "s2_base_geom",
+      "aug_profile": "geom"
+    }
+  },
+  {
+    "config": "configs/b01_convnext_base.json",
+    "folds": [
+      0,
+      1
+    ],
+    "set": {
+      "name": "s2_base_robust"
+    }
+  },
+  {
+    "config": "configs/b01_convnext_base.json",
+    "folds": [
+      0,
+      1
+    ],
+    "set": {
+      "name": "s2_base_robust_cw",
+      "class_weight": "inv_sqrt"
+    }
+  },
+  {
+    "config": "configs/b01_convnext_base.json",
+    "folds": [
+      0,
+      1
+    ],
+    "set": {
+      "name": "s2_base_robust_384",
+      "img_size": 384,
+      "batch_size": 16,
+      "grad_accum": 2
+    }
+  },
+  {
+    "config": "configs/b01_convnext_base.json",
+    "folds": [
+      0,
+      1
+    ],
+    "set": {
+      "name": "s2_base_robust_morph",
+      "aux_features": "morph",
+      "aux_mode": "cached"
+    }
+  }
+]

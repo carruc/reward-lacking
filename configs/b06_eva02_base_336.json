@@ -1,0 +1,17 @@
+{
+  "name": "b06_eva02_base_336",
+  "img_size": 336,
+  "epochs": 20,
+  "warmup_epochs": 1.0,
+  "layer_decay": 0.75,
+  "weight_decay": 0.05,
+  "label_smoothing": 0.1,
+  "ema_decay": 0.999,
+  "patience": 6,
+  "aug_profile": "robust",
+  "batch_size": 16,
+  "grad_accum": 2,
+  "drop_path": 0.1,
+  "model": "eva02_base_patch14_448.mim_in22k_ft_in22k_in1k",
+  "lr": 5e-05
+}

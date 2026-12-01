@@ -1,0 +1,12 @@
+[
+  {
+    "config": "configs/b01_convnext_base.json",
+    "folds": [
+      0,
+      1,
+      2,
+      3,
+      4
+    ]
+  }
+]
