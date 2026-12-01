@@ -57,3 +57,25 @@ bound): feasible locally overnight. EfficientNetV2-M @384 and EVA-02-L were not 
 ## Morphology in the final model
 Phase 03 showed structural features help *frozen* probes; whether they help a fine-tuned network is the S1a/S2 question. If A02
 does not beat A01 by the fixed rule, it is dropped from the competitive model and kept only as a research result.
+
+## S1a result (2026-12-01): A01 RGB vs A02 RGB + morphology, ConvNeXt-T, folds 0–1, 20 epochs, seed 42
+
+| | A01 | A02 | Δ (A02 − A01), fold 0 / fold 1 |
+|---|---|---|---|
+| Val WF1 (8-view TTA, headline) | 0.8370 | 0.8429 | **+0.0058** (+0.0072 / +0.0045) |
+| Val WF1, single view | 0.8383 | 0.8299 | −0.0084 (−0.0073 / −0.0095) |
+| Macro F1 (TTA) | 0.8300 | 0.8352 | +0.0052 |
+| Synthetic-corruption WF1, mean of 5 | 0.8185 | 0.8181 | −0.0004 (exposure/noise +0.008, stripe −0.007, patch −0.012) |
+| Audit-flagged real corrupted images (n = 24) | 0.578 | 0.604 | +0.027 (too few to interpret) |
+
+Paired bootstrap on the 1,199 pooled OOF images: Δ = +0.0057, 95 % CI [−0.0040, +0.0158], P(Δ ≤ 0) = 0.13. The two models
+disagree on 47 images (A02 alone right on 21, A01 alone right on 15). Largest per-class gain: class 7 (+0.014, both folds).
+Learned fusion weight α ≈ 0.17–0.18 (init 0.1), so the network does use the morphology branch. Both runs: 25–27 min/fold,
+4.6 GB peak, no overfitting (validation loss still falling); best epoch 17–20 of 20, so the schedule is at most slightly short.
+
+**Decision.** A02 passes the pre-registered rule (mean Δ ≥ +0.005 on folds 0–1, both folds positive), so the morphology branch
+stays in the candidate set. The evidence is weak: the margin is inside single-model noise, the gain exists only with TTA (it
+reverses without TTA), and robustness to stripe/patch corruptions is slightly worse. It therefore does **not** become a default
+for every backbone: S1b screens RGB-only backbones, and morphology is re-tested once on the best S1b backbone in S2 under the same
+rule. It is dropped from the competitive model if that test fails. Open question for S2: why TTA helps A02 (+0.013) but not A01
+(−0.001). A02's predictions appear less invariant to D4 transforms, even though its morphology input is exactly D4-invariant.
