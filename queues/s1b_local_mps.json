@@ -1,0 +1,135 @@
+[
+  {
+    "config": "configs/b02_convnext_large_clip.json",
+    "folds": [
+      0
+    ],
+    "set": {
+      "epochs": 15,
+      "abort_rules": [
+        [
+          5,
+          0.7
+        ],
+        [
+          10,
+          0.8
+        ]
+      ]
+    }
+  },
+  {
+    "config": "configs/b01_convnext_base.json",
+    "folds": [
+      0
+    ],
+    "set": {
+      "epochs": 15,
+      "abort_rules": [
+        [
+          5,
+          0.7
+        ],
+        [
+          10,
+          0.8
+        ]
+      ]
+    }
+  },
+  {
+    "config": "configs/b06_eva02_base_336.json",
+    "folds": [
+      0
+    ],
+    "set": {
+      "epochs": 15,
+      "abort_rules": [
+        [
+          5,
+          0.7
+        ],
+        [
+          10,
+          0.8
+        ]
+      ]
+    }
+  },
+  {
+    "config": "configs/b05_dinov2_base_252.json",
+    "folds": [
+      0
+    ],
+    "set": {
+      "epochs": 15,
+      "abort_rules": [
+        [
+          5,
+          0.7
+        ],
+        [
+          10,
+          0.8
+        ]
+      ]
+    }
+  },
+  {
+    "config": "configs/b03_convnextv2_base.json",
+    "folds": [
+      0
+    ],
+    "set": {
+      "epochs": 15,
+      "abort_rules": [
+        [
+          5,
+          0.7
+        ],
+        [
+          10,
+          0.8
+        ]
+      ]
+    }
+  },
+  {
+    "config": "configs/b07_swinv2_base.json",
+    "folds": [
+      0
+    ],
+    "set": {
+      "epochs": 15,
+      "abort_rules": [
+        [
+          5,
+          0.7
+        ],
+        [
+          10,
+          0.8
+        ]
+      ]
+    }
+  },
+  {
+    "config": "configs/b04_effnetv2_m_384.json",
+    "folds": [
+      0
+    ],
+    "set": {
+      "epochs": 15,
+      "abort_rules": [
+        [
+          5,
+          0.7
+        ],
+        [
+          10,
+          0.8
+        ]
+      ]
+    }
+  }
+]

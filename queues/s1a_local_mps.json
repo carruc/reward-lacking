@@ -2,13 +2,15 @@
   {
     "config": "configs/a01_convnext_tiny.json",
     "folds": [
-      0
+      0,
+      1
     ]
   },
   {
     "config": "configs/a02_convnext_tiny_morph.json",
     "folds": [
-      0
+      0,
+      1
     ]
   }
 ]
